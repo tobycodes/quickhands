@@ -42,10 +42,13 @@ No app can switch these on by itself. That's macOS protecting you. If a prompt d
 | **Off** | Not listening. This is the state until you first run `/quickhands`. | `/listen off` or `/quickhands off` |
 
 - **Voice belongs to one session**: the one where you last ran `/quickhands`. Only that session hears you, talks back and skips approval prompts. Your other Claude Code sessions stay normal, and their status line says voice is elsewhere. Run `/quickhands` in another session to move voice there. When that session closes, the mic turns off within a few seconds.
+- **Interrupt any time.** Start with “stop”, “wait”, “hold on”, “hang on”, “cancel” or “never mind” while Claude is talking or working, and it stops right away. Whatever you say next becomes its new instruction: “stop, open Mail instead”. The word only counts at the start, so “don't stop the server” is an ordinary request.
+- After Claude answers out loud, you can reply without the wake word for 20 s.
 - “Stop listening” ends a session or the follow-up window.
 - In wake mode, double-tapping right ⌥ opens the follow-up window without saying the wake word.
 - `/listen words claude,jarvis` changes the wake word. `/listen model base.en` trades accuracy for speed (`tiny.en`, `base.en`, `small.en`, `medium.en`, `large-v3-turbo`).
 - `/listen status` shows what it last heard and which microphone it uses. `/listen mic MacBook` picks a specific input; `/listen debug on` keeps the last 20 clips it heard (on your Mac only) so you can play them back.
+- `/listen speak off` stops Claude talking back: it still hears you and answers in text. `/listen speak on` turns spoken replies back on.
 - You'll hear a *tink* when it's listening, a *pop* when it sent your words to Claude, and a *bottle* when a session ends.
 
 ## Safety

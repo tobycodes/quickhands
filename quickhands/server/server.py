@@ -241,11 +241,15 @@ def act(actions: list[dict], observe: str = "auto", settle_ms: int = 1500, confi
     _update_state(armed_until=now + rules.ARM_SECONDS, busy_until=now + 60, last_action_ts=now)
     expected = B.mouse()
     done, stopped, log = 0, None, []
+    voice = vl.voice_dir()
     try:
         for a in steps:
             cur = B.mouse()
             if math.dist(cur, expected) > 8:
                 stopped = "the person moved the mouse, so the batch stopped (they may be taking over)"
+                break
+            if vl.interrupt_waiting(voice, now):
+                stopped = "the person interrupted by voice; their words follow"
                 break
             op = a["op"]
             if op == "click":
@@ -346,6 +350,8 @@ def speak(text: str, rate_wpm: int = 210) -> str:
     if not text:
         return "Nothing to say."
     d = vl.voice_dir()
+    if not vl.load_config(d)["speak"]:
+        return "Spoken replies are off (/listen speak off). Say this in your text reply instead."
     path = os.path.join(d, "speaking.json")
     now = time.time()
     # Mute generously up front; the thread below tightens it to when `say` really ends.
@@ -360,6 +366,7 @@ def speak(text: str, rate_wpm: int = 210) -> str:
     proc = subprocess.Popen(["say", "-r", str(int(rate_wpm)), text],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     _speaker = proc
+    vl.write_json(path, {**vl.speaking_info(d), "pid": proc.pid})  # lets a spoken "stop" cut it off
 
     def unmute_after_exit():
         proc.wait()

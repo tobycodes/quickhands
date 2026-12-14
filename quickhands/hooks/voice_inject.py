@@ -27,7 +27,7 @@ def main() -> int:
     d = vl.voice_dir()
     if not vl.is_owner_session(d, payload.get("session_id")):
         return 0  # speech belongs to the session that ran /quickhands
-    items = vl.claim_all(d)
+    items = vl.claim_all(d, skip_interrupts=True)  # the mod stops the turn for those
     if not items:
         return 0
     said = " / ".join(f"“{i['text']}”" for i in items)

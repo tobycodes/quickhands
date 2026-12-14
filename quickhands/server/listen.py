@@ -25,6 +25,7 @@ from __future__ import annotations
 import fcntl
 import os
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -238,6 +239,8 @@ class Listener:
         self.zero_since = None
         self.told = set()
         self._status_at = 0.0
+        self._spoke_mark = (None, None)   # (at, until) of the last spoken reply seen
+        self._short_segments = False      # cut audio into short pieces while the Mac talks
 
     # -- config & state ----------------------------------------------------
     def set_session(self, active: bool):
@@ -255,6 +258,7 @@ class Listener:
         if self.gate.tick(now) == "session-timeout":
             self.set_session(False)
             play("stopped", self.cfg["sounds"])
+        self.follow_spoken_reply()
         vl.drop_stale(self.d, now)
         vl.prune_claimed(self.d, now)
         if self.double_tap.is_set():
@@ -264,6 +268,26 @@ class Listener:
             elif self.cfg["mode"] == "wake":
                 self.gate.open_conversation(now)
                 play("listening", self.cfg["sounds"])
+
+    def follow_spoken_reply(self):
+        """A new reply drops anything half-heard, and its end opens the follow-up window."""
+        spoke = vl.speaking_info(self.d)
+        mark = (spoke.get("at"), spoke.get("until"))
+        if mark == self._spoke_mark:
+            return
+        if mark[0] != self._spoke_mark[0]:
+            self.seg = vl.Segmenter()
+        self._spoke_mark = mark
+        self.gate.note_spoken(float(spoke.get("until") or 0))
+
+    def stop_speaking(self):
+        """Cut off the Mac's spoken reply."""
+        info = vl.speaking_info(self.d)
+        try:
+            os.kill(int(info["pid"]), signal.SIGTERM)
+        except (KeyError, ValueError, ProcessLookupError, PermissionError):
+            pass
+        vl.write_json(os.path.join(self.d, "speaking.json"), {**info, "until": 0})
 
     def want_mic(self) -> bool:
         if not vl.owner_alive(self.d, self.clock()):
@@ -290,13 +314,20 @@ class Listener:
     # -- audio -------------------------------------------------------------
     def handle_frame(self, frame: bytes):
         now = self.clock()
-        if now < vl.speaking_until(self.d):  # don't hear our own spoken replies
-            self.seg = vl.Segmenter()        # and drop anything half-heard when speech began
-            return
         self._check_silence(frame, now)
+        self.match_segments_to_speech(now)
         utt = self.seg.feed(frame, self.vad(frame))
         if utt:
             self.handle_utterance(utt)
+
+    def match_segments_to_speech(self, now: float):
+        """While the Mac talks, its voice never pauses long enough to end an utterance, so an
+        interrupt would be buried in it. Short pieces let "hold on" surface within a second or two."""
+        short = now < vl.speaking_until(self.d) + 0.5
+        if short == self._short_segments or self.seg.active:
+            return
+        self._short_segments = short
+        self.seg = vl.Segmenter(end_silence=8, max_frames=50) if short else vl.Segmenter()
 
     def _check_silence(self, frame: bytes, now: float):
         if any(frame):
@@ -334,10 +365,16 @@ class Listener:
         text, lp, ns, cr = (list(self.transcriber(pcm)) + [None] * 4)[:4]
         now = self.clock()
         spoke = vl.speaking_info(self.d)
-        if spoke.get("text") and now - float(spoke.get("at", 0)) < 30 and vl.is_echo(text, spoke["text"]):
+        speaking = now < float(spoke.get("until") or 0) + 0.5
+        if speaking:
+            text = vl.strip_echo_prefix(text, spoke.get("text", ""))
+            if not text:
+                log(self.d, "heard an echo of our own reply, ignored")
+                return vl.Decision(why="echo")
+        elif spoke.get("text") and now - float(spoke.get("at", 0)) < 30 and vl.is_echo(text, spoke["text"]):
             log(self.d, "heard an echo of our own reply, ignored")
             return vl.Decision(why="echo")
-        dec = self.gate.decide(text, now, lp, ns, cr)
+        dec = self.gate.decide(text, now, lp, ns, cr, speaking=speaking)
         secs = len(pcm) / 2 / RATE
         # Speech that wasn't for Claude stays out of the log unless debug is on.
         shown = repr(text) if dec.deliver or self.cfg.get("debug") else f"<{len(text.split())} words>"
@@ -352,9 +389,11 @@ class Listener:
             self.last_heard, self.last_heard_at = text, now
         if dec.why == "stop" and self.cfg["mode"] == "session":
             self.set_session(False)
+        if dec.interrupt and speaking:
+            self.stop_speaking()
         if dec.deliver and dec.text:
             if vl.owner_alive(self.d, now):
-                vl.enqueue(self.d, dec.text, dec.why, now)
+                vl.enqueue(self.d, dec.text, dec.why, now, interrupt=dec.interrupt)
             else:
                 log(self.d, "no session holds voice; dropped")
                 dec.sound = None

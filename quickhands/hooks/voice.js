@@ -14,6 +14,7 @@ let lastLine = ''
 let dirCache = ''
 let myToken = ''          // identifies this session; /quickhands makes it the voice owner
 let lastBeat = 0
+let currentTurn = ''      // the main loop's running turn, which a spoken interrupt cancels
 
 async function voiceDir($) {
   if (dirCache) return dirCache
@@ -47,7 +48,7 @@ async function markClaude($, isBusy) {
 }
 
 // Take the oldest waiting utterance. `mv` fails if the hook took it first.
-async function claimOne($) {
+async function claimOne($, interruptOnly = false) {
   const d = await voiceDir($)
   let entries = []
   try {
@@ -57,6 +58,7 @@ async function claimOne($) {
   }
   const names = entries.map(x => x.name).filter(n => n.endsWith('.json')).sort()
   for (const name of names) {
+    if (interruptOnly && !((await readJson($, d + '/inbox/' + name)) || {}).interrupt) continue
     const r = await $.process.run(['mv', d + '/inbox/' + name, d + '/claimed/' + name])
     if (r.exitCode !== 0) continue
     const item = await readJson($, d + '/claimed/' + name)
@@ -83,6 +85,33 @@ async function heartbeat($) {
   lastBeat = now
   const d = await voiceDir($)
   await $.fs.write(d + '/owner.json', JSON.stringify({ token: myToken, at: now / 1000 }))
+}
+
+// "Stop", "wait", "hold on"… while Claude works: end its turn, then hand it what followed.
+async function interruptIfBusy($) {
+  if (busy === 0 || !currentTurn || submitting) return
+  const item = await claimOne($, true)
+  if (!item) return
+  try {
+    await $.turn.abort({ turnId: currentTurn })
+  } catch (err) {
+    await putBack($, item.name)
+    return
+  }
+  submitting = true
+  const text = '🎙 ' + item.text + '\n(This interrupted you mid-task. Say in one sentence where you stopped, then do what they ask.)'
+  $.prompt.submit({ text: text, asUser: true }).then(
+    async result => {
+      submitting = false
+      if (result && result.drop) {
+        heldAfterStop = true
+        await putBack($, item.name)
+      }
+    },
+    async err => {
+      submitting = false
+      await putBack($, item.name)
+    })
 }
 
 async function deliverIfIdle($) {
@@ -154,6 +183,7 @@ const HELP = [
   '/listen model small.en        speech model: tiny.en, base.en, small.en, medium.en, large-v3-turbo',
   '/listen mic MacBook           use the input whose name contains this (empty = macOS default)',
   '/listen debug on|off          keep the last 20 heard clips in ~/.quickhands/voice/debug',
+  '/listen speak on|off          read Claude’s replies aloud, or answer in text only',
   '/listen status    what the listener is doing',
 ].join('\n')
 
@@ -165,6 +195,7 @@ export function register(on) {
       try {
         if (await isOwner($)) {
           await heartbeat($)
+          await interruptIfBusy($)
           await deliverIfIdle($)
         }
         await statusLine($)
@@ -184,6 +215,7 @@ export function register(on) {
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       busy += 1
+      currentTurn = e.turnId
       heldAfterStop = false
       if (await isOwner($)) await markClaude($, true)
     }
@@ -193,6 +225,7 @@ export function register(on) {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
       busy = Math.max(0, busy - 1)
+      if (busy === 0) currentTurn = ''
       if (busy === 0 && (await isOwner($))) await markClaude($, false)
     }
     return next(e)
@@ -240,6 +273,12 @@ export function register(on) {
       return { text: rest === 'on'
         ? 'Debug on: the last 20 things it hears are kept as audio in ~/.quickhands/voice/debug (on this Mac only).'
         : 'Debug off. Delete ~/.quickhands/voice/debug to remove saved clips.' }
+    }
+    if (sub === 'speak' && (rest === 'on' || rest === 'off')) {
+      await writeConfig($, { speak: rest === 'on' })
+      return { text: rest === 'on'
+        ? 'Spoken replies on: Claude answers out loud.'
+        : 'Spoken replies off: Claude answers in text. It still hears you.' }
     }
     if (sub === 'mic') {
       await writeConfig($, { input_device: rest })

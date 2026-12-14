@@ -54,6 +54,7 @@ DEFAULT_CONFIG = {
     "session_timeout_s": 180,    # session mode: end the session after this much quiet
     "model": "small.en",         # faster-whisper model: tiny.en, base.en, small.en, medium.en, large-v3-turbo
     "sounds": True,
+    "speak": True,               # read Claude's replies aloud; /listen speak off: Claude replies in text only
     "double_tap": True,          # double-tap right Option: start/stop a session, or open the follow-up window
     "session": {"active": False, "changed_at": 0},
     "input_device": "",          # microphone name (part of it is enough); empty = macOS default input
@@ -127,6 +128,16 @@ HALLUCINATIONS = {
 }
 
 
+INTERRUPT_WORDS = r"(?:stop|wait|hold on|hang on|cancel|never ?mind)"
+
+
+def parse_interrupt(text: str, wake_words=("claude",)) -> str | None:
+    """The words after an interrupt word that opens `text` ("" if none), or None if it doesn't."""
+    m = re.match(rf"^\W*(?:{LEADERS}\W+)?(?:(?:{_alts(wake_words)})\W+)?{INTERRUPT_WORDS}\b"
+                 rf"[\s,.:;!?\-]*(.*)$", text.strip(), re.I | re.S)
+    return m.group(1).strip() if m else None
+
+
 def _norm(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9']+", text.lower()))
 
@@ -168,6 +179,7 @@ class Decision:
     text: str = ""
     why: str = ""                # wake | follow-up | session | ignored | noise | stop | wake-only
     sound: str | None = None     # which cue to play: "listening", "sent", "stopped"
+    interrupt: bool = False      # cut Claude off: stop its turn or its spoken reply
 
 
 @dataclass
@@ -204,6 +216,11 @@ class Gate:
             self.conversation_until = max(self.conversation_until, now + self.follow_up_s)
         self.claude_busy = busy
 
+    def note_spoken(self, until: float):
+        """After a spoken reply, the person can answer without the wake word."""
+        if self.mode == "wake":
+            self.conversation_until = max(self.conversation_until, until + self.follow_up_s)
+
     def open_conversation(self, now: float):
         self.conversation_until = now + self.follow_up_s
 
@@ -218,7 +235,7 @@ class Gate:
         return None
 
     def decide(self, text: str, now: float, avg_logprob=None, no_speech_prob=None,
-               compression_ratio=None) -> Decision:
+               compression_ratio=None, speaking: bool = False) -> Decision:
         if self.mode == "off":
             return Decision(why="ignored")
         if is_noise(text, avg_logprob, no_speech_prob, compression_ratio):
@@ -229,6 +246,15 @@ class Gate:
             self.conversation_until = 0
             self.session_active = False
             return Decision(why="stop", sound="stopped")
+
+        after = None if STOP_RE.match(text.strip()) else parse_interrupt(text, self._words)
+        if after is not None and (self.claude_busy or speaking):
+            self.open_conversation(now)
+            if not self.claude_busy and not after:  # a bare "hold on" only silences the reply
+                return Decision(why="interrupt", interrupt=True)
+            return Decision(True, text.strip(), "interrupt", "sent", interrupt=True)
+        if speaking:  # while the Mac talks, only an interrupt gets through
+            return Decision(why="ignored")
 
         if self.mode == "session":
             if not self.session_active:
@@ -338,15 +364,21 @@ class DoubleTap:
 
 # --------------------------------------------------------------------- inbox
 
-def enqueue(d: str, text: str, why: str, now: float | None = None) -> str:
+def enqueue(d: str, text: str, why: str, now: float | None = None, interrupt: bool = False) -> str:
     now = now or time.time()
     name = f"{now:.3f}-{os.getpid()}.json"
-    write_json(os.path.join(d, "inbox", name), {"text": text, "via": why, "at": now})
+    item = {"text": text, "via": why, "at": now}
+    if interrupt:
+        item["interrupt"] = True
+    write_json(os.path.join(d, "inbox", name), item)
     return name
 
 
-def claim_all(d: str) -> list[dict]:
-    """Atomically take every waiting utterance (rename wins once, even across processes)."""
+def claim_all(d: str, skip_interrupts: bool = False) -> list[dict]:
+    """Atomically take every waiting utterance (rename wins once, even across processes).
+
+    skip_interrupts leaves interrupt items for the mod, which stops Claude's turn for them.
+    """
     inbox, claimed = os.path.join(d, "inbox"), os.path.join(d, "claimed")
     out = []
     try:
@@ -355,6 +387,8 @@ def claim_all(d: str) -> list[dict]:
         return out
     for n in names:
         src, dst = os.path.join(inbox, n), os.path.join(claimed, n)
+        if skip_interrupts and (read_json(src) or {}).get("interrupt"):
+            continue
         try:
             os.rename(src, dst)
         except OSError:
@@ -385,6 +419,21 @@ def spoken_yes_since(d: str, since: float) -> bool:
         t = item.get("text", "")
         if YES_RE.search(t) and not NO_RE.search(t):
             return True
+    return False
+
+
+def interrupt_waiting(d: str, since: float) -> bool:
+    """Has the person interrupted Claude since `since`, whether or not it was picked up yet?"""
+    for sub in ("inbox", "claimed"):
+        folder = os.path.join(d, sub)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for n in names:
+            item = read_json(os.path.join(folder, n)) or {}
+            if item.get("interrupt") and float(item.get("at", 0)) >= since:
+                return True
     return False
 
 
@@ -448,6 +497,18 @@ def prune_claimed(d: str, now: float | None = None) -> None:
 
 def _words(text: str) -> list[str]:
     return re.findall(r"[a-z0-9']+", text.lower())
+
+
+def strip_echo_prefix(heard: str, spoken: str) -> str:
+    """`heard` without the leading words that are the Mac's own reply ("" if it was all echo).
+
+    The Mac's voice and the person's interrupt often arrive as one stretch of audio.
+    """
+    said = set(_words(spoken))
+    for m in re.finditer(r"[A-Za-z0-9']+", heard):
+        if m.group().lower() not in said:
+            return heard[m.start():].strip()
+    return ""
 
 
 def is_echo(heard: str, spoken: str) -> bool:

@@ -283,16 +283,48 @@ def test_listener_session_mode_closes_mic(vdir, monkeypatch):
     assert [i["text"] for i in vl.claim_all(vdir)] == ["open mail"]
 
 
-def test_listener_ignores_audio_while_speaking(vdir, monkeypatch):
+def test_listener_speech_during_reply_only_interrupts(vdir, monkeypatch):
     import listen
     monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
-    vl.write_json(os.path.join(vdir, "speaking.json"), {"until": time.time() + 60})
+    say = subprocess.Popen(["sleep", "30"])
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": time.time() + 60, "text": "Sure, I'll open it", "at": time.time(), "pid": say.pid})
+    make_owner(vdir, time.time() + 3600)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: ScriptedTranscriber(
+        ["Claude, this is the Mac talking", "hold on, open Mail"]))
+    mic.pending = speech(); L.step()
+    mic.pending = speech(); L.step()
+    items = vl.claim_all(vdir)
+    assert [(i["text"], i.get("interrupt")) for i in items] == [("hold on, open Mail", True)]
+    assert vl.speaking_until(vdir) == 0
+    assert say.wait(timeout=2) is not None   # the reply was cut off
+
+
+def test_listener_ignores_echo_with_an_interrupt_word(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": time.time() + 60, "text": "Wait for the build, then I'll check", "at": time.time()})
+    make_owner(vdir, time.time() + 3600)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: ScriptedTranscriber(
+        ["wait for the build then I'll check"]))
+    mic.pending = speech(); L.step()
+    assert vl.claim_all(vdir) == []
+
+
+def test_listener_opens_window_after_reply(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": time.time() - 1, "text": "Done.", "at": time.time() - 3})
     make_owner(vdir, time.time() + 3600)
     mic = FakeMic()
     L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f),
-                        transcriber_factory=lambda m: ScriptedTranscriber(["Claude, this is the Mac talking"]))
+                        transcriber_factory=lambda m: ScriptedTranscriber(["open Safari"]))
     mic.pending = speech(); L.step()
-    assert vl.claim_all(vdir) == []
+    assert [i["text"] for i in vl.claim_all(vdir)] == ["open Safari"]
 
 
 def test_listener_flags_silent_mic(vdir, monkeypatch, capsys):
@@ -409,6 +441,11 @@ def test_speak_and_setup_tools(vdir, monkeypatch, tmp_path):
     assert vl.speaking_until(vdir) > time.time()
     assert "Claude Code is running inside" in server.setup(request=False)
 
+    vl.write_json(os.path.join(vdir, "config.json"), {"speak": False})
+    os.remove(os.path.join(vdir, "speaking.json"))
+    assert "Spoken replies are off" in server.speak("Opening Safari now")
+    assert not os.path.exists(os.path.join(vdir, "speaking.json"))
+
 
 # ----------------------------------------------------------- multi-session
 
@@ -499,6 +536,13 @@ def test_inject_only_in_owner_session(vdir, tmp_path):
     assert "the blue one" in out["hookSpecificOutput"]["additionalContext"]
 
 
+def test_inject_leaves_interrupts_for_the_mod(vdir, tmp_path):
+    make_owner(vdir, time.time())
+    vl.enqueue(vdir, "open Mail", "interrupt", interrupt=True)
+    assert run_hook("voice_inject.py", {"session_id": "sess-A"}, {"QUICKHANDS_HOME": str(tmp_path)}) is None
+    assert len(os.listdir(os.path.join(vdir, "inbox"))) == 1
+
+
 # ----------------------------------------------------------- hallucinations
 
 @pytest.mark.parametrize("text,noise", [
@@ -526,3 +570,84 @@ def test_noise_gate_learns_the_room():
     assert not g(1200, True)          # fan-level "speech" is rejected
     assert g(4000, True)              # a real voice well above the room passes
     assert not g(4000, False)         # loud but not voice-like
+
+
+# ------------------------------------------------------------------ interrupts
+
+@pytest.mark.parametrize("said, rest", [
+    ("stop", ""), ("Stop, open Mail instead.", "open Mail instead."), ("hold on", ""),
+    ("Claude, wait. Use the other file", "Use the other file"), ("um never mind", ""),
+    ("don't stop the server", None), ("wait for the build to finish", "for the build to finish"),
+    ("stopwatch app", None),
+])
+def test_parse_interrupt(said, rest):
+    assert vl.parse_interrupt(said) == rest
+
+
+def test_interrupt_only_while_busy_or_speaking():
+    g = vl.Gate(mode="wake")
+    assert not g.decide("stop, open Mail", 0).interrupt                  # idle: not an interrupt
+    g.set_claude(True, 0)
+    d = g.decide("stop, open Mail", 1)
+    assert d.interrupt and d.deliver and d.text == "stop, open Mail"
+    assert not g.decide("don't stop the server", 2).interrupt             # mid-sentence
+    g2 = vl.Gate(mode="wake")
+    assert g2.decide("hold on", 0, speaking=True).interrupt
+    assert g2.decide("Claude, open Safari", 0, speaking=True).why == "ignored"
+
+
+def test_spoken_reply_opens_the_follow_up_window():
+    g = vl.Gate(mode="wake", follow_up_s=20)
+    g.note_spoken(100)
+    assert g.conversation_open(115) and not g.conversation_open(121)
+
+
+def test_interrupt_items(vdir):
+    vl.enqueue(vdir, "open Mail", "interrupt", 100.0, interrupt=True)
+    vl.enqueue(vdir, "also this", "follow-up", 101.0)
+    assert vl.interrupt_waiting(vdir, 50) and not vl.interrupt_waiting(vdir, 150)
+    assert [i["text"] for i in vl.claim_all(vdir, skip_interrupts=True)] == ["also this"]
+    assert [i["text"] for i in vl.claim_all(vdir)] == ["open Mail"]
+
+
+def test_stop_listening_never_interrupts():
+    g = vl.Gate(mode="wake")
+    g.set_claude(True, 0)
+    assert not g.decide("stop listening", 0).interrupt
+
+
+def test_interrupt_keeps_the_whole_utterance():
+    g = vl.Gate(mode="wake")
+    g.set_claude(True, 0)
+    assert g.decide("Stop the server", 0).text == "Stop the server"
+
+
+def test_bare_interrupt_while_idle_only_cuts_speech():
+    g = vl.Gate(mode="wake")
+    d = g.decide("hold on", 0, speaking=True)
+    assert d.interrupt and not d.deliver
+    assert g.decide("hold on, open Notes", 1, speaking=True).deliver
+
+
+@pytest.mark.parametrize("heard, spoken, left", [
+    ("Okay I am opening Mail now hold on", "Okay, I am opening Mail now.", "hold on"),
+    ("wait for the build then I'll check", "Wait for the build, then I'll check", ""),
+    ("hold on, open Notes", "Okay, I am opening Mail now.", "hold on, open Notes"),
+])
+def test_strip_echo_prefix(heard, spoken, left):
+    assert vl.strip_echo_prefix(heard, spoken) == left
+
+
+def test_listener_hears_interrupt_running_into_the_reply(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": time.time() + 60, "text": "Okay, I am opening Mail now.", "at": time.time()})
+    make_owner(vdir, time.time() + 3600)
+    mic = FakeMic()
+    heard = ["Okay, I am opening", "Mail now. Hold on, open Notes", "open Notes", "Notes", "x", "x"]
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f),
+                        transcriber_factory=lambda m: ScriptedTranscriber(heard))
+    mic.pending = speech(150); L.step()     # one unbroken stretch: the Mac's voice, then the person's
+    items = vl.claim_all(vdir)
+    assert items and items[0].get("interrupt")

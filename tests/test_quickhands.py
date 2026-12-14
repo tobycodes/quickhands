@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import numpy as np
 import pytest
@@ -269,4 +270,25 @@ def test_takeover_stops_batch(tmp_path, monkeypatch):
     b.type_text = type_and_user_moves
     out = server.act([{"type": "a"}, {"key": "tab"}, {"type": "b"}], observe="none")
     assert "Ran 1/3 actions" in out[0] and "person moved the mouse" in out[0]
+    assert b.text == "a"
+
+
+def test_interrupt_stops_batch(tmp_path, monkeypatch):
+    """If the person says "stop" mid-batch, act stops before its next step."""
+    monkeypatch.setenv("QUICKHANDS_BACKEND", "fake")
+    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(tmp_path))
+    monkeypatch.setenv("QUICKHANDS_HOME", str(tmp_path))   # never the real inbox
+    import importlib
+    import voice_logic as vl
+    server = importlib.import_module("server")
+    importlib.reload(server)
+    b = server.B
+    orig_type = b.type_text
+
+    def type_and_person_says_stop(text):
+        orig_type(text)
+        vl.enqueue(vl.voice_dir(), "stop", "interrupt", time.time(), interrupt=True)
+    b.type_text = type_and_person_says_stop
+    out = server.act([{"type": "a"}, {"key": "tab"}, {"type": "b"}], observe="none")
+    assert "Ran 1/3 actions" in out[0] and "interrupted by voice" in out[0]
     assert b.text == "a"
