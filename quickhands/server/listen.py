@@ -1,0 +1,432 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "numpy",
+#   "sounddevice",
+#   "webrtcvad-wheels",
+#   "faster-whisper>=1.0",
+#   "pyobjc-framework-Quartz; sys_platform == 'darwin'",
+# ]
+# ///
+"""quickhands voice listener. Runs for the whole session as a Claude Code monitor.
+
+Microphone → voice activity detection → on-device Whisper → wake word / session
+rules → inbox. The quickhands mod and PostToolUse hook hand the inbox to Claude.
+Nothing you say leaves the Mac. Audio is written to disk only with /listen debug on.
+
+It prints to stdout (which reaches Claude) only when something needs fixing, such
+as microphone permission. Everything else goes to ~/.quickhands/voice/listener.log.
+
+Usage: listen.py            run
+       listen.py --warmup   download the speech model and exit
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import voice_logic as vl  # noqa: E402
+
+RATE = 16000
+FRAME_MS = 30
+FRAME_BYTES = RATE * FRAME_MS // 1000 * 2  # int16 mono
+
+SOUNDS = {  # macOS system sounds for cues
+    "listening": "/System/Library/Sounds/Tink.aiff",
+    "sent": "/System/Library/Sounds/Pop.aiff",
+    "stopped": "/System/Library/Sounds/Bottle.aiff",
+}
+
+
+LOG_MAX_BYTES = 1_000_000
+
+
+def log(d: str, msg: str):
+    path = os.path.join(d, "listener.log")
+    try:
+        if os.path.getsize(path) > LOG_MAX_BYTES:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+    try:
+        with open(path, "a") as f:
+            f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def tell_claude(msg: str):
+    """One line to stdout reaches Claude as a monitor notification. Use sparingly."""
+    print(f"[voice] {msg}", flush=True)
+
+
+# ------------------------------------------------------------------ components
+
+class Mic:
+    """sounddevice input stream delivering 30 ms int16 frames into a queue."""
+
+    def __init__(self, device: str = ""):
+        import sounddevice as sd
+        self.q: queue.Queue = queue.Queue(maxsize=2000)
+        self._sd = sd
+        self.stream = None
+        self.want_device = device
+        self.device_name = ""
+
+    def _pick(self):
+        """Index of the configured input device (by name fragment), or None for the default."""
+        if not self.want_device:
+            return None
+        for i, dev in enumerate(self._sd.query_devices()):
+            if dev.get("max_input_channels", 0) > 0 and self.want_device.lower() in dev["name"].lower():
+                return i
+        return None
+
+    def open(self):
+        if self.stream is None:
+            idx = self._pick()
+            info = self._sd.query_devices(idx if idx is not None else self._sd.default.device[0])
+            self.device_name = info.get("name", "?")
+            self.stream = self._sd.RawInputStream(
+                samplerate=RATE, channels=1, dtype="int16", blocksize=RATE * FRAME_MS // 1000,
+                device=idx, callback=lambda data, frames, t, status: self._push(bytes(data)))
+            self.stream.start()
+
+    def _push(self, b: bytes):
+        try:
+            self.q.put_nowait(b)
+        except queue.Full:
+            pass
+
+    def close(self):
+        if self.stream is not None:
+            try:
+                self.stream.stop(); self.stream.close()
+            finally:
+                self.stream = None
+                while not self.q.empty():
+                    self.q.get_nowait()
+
+    @property
+    def is_open(self):
+        return self.stream is not None
+
+    def frames(self, timeout=0.05):
+        try:
+            yield self.q.get(timeout=timeout)
+        except queue.Empty:
+            return
+        while True:
+            try:
+                yield self.q.get_nowait()
+            except queue.Empty:
+                return
+
+
+def rms(frame: bytes) -> float:
+    import numpy as np
+    a = np.frombuffer(frame, dtype=np.int16).astype(np.float32)
+    return float(np.sqrt((a * a).mean())) if a.size else 0.0
+
+
+class Vad:
+    """webrtcvad (strictest setting) plus an adaptive loudness gate."""
+
+    def __init__(self, aggressiveness: int = 3):
+        try:
+            import webrtcvad
+            self._v = webrtcvad.Vad(aggressiveness)
+        except ImportError:  # pragma: no cover
+            self._v = None
+        self.gate = vl.NoiseGate()
+
+    def __call__(self, frame: bytes) -> bool:
+        says = True
+        if self._v is not None:
+            try:
+                says = self._v.is_speech(frame, RATE)
+            except Exception:
+                says = False
+        return self.gate(rms(frame), says)
+
+
+class Transcriber:
+    def __init__(self, model: str, d: str):
+        from faster_whisper import WhisperModel
+        self.name = model
+        self.model = WhisperModel(model, device="cpu", compute_type="int8",
+                                  download_root=os.path.join(d, "models"))
+        self.english = model.endswith(".en")
+
+    def __call__(self, pcm: bytes):
+        """Returns (text, avg_logprob, no_speech_prob, compression_ratio)."""
+        import numpy as np
+        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        # No initial prompt: a prompt like "Hey Claude," makes Whisper continue it
+        # ("how are you? how are you?") on short or unclear audio. Silero VAD strips
+        # non-speech first; temperature 0 only, so an unsure model doesn't improvise.
+        segs, _ = self.model.transcribe(
+            audio, language="en" if self.english else None, beam_size=5, temperature=0.0,
+            condition_on_previous_text=False, without_timestamps=True,
+            vad_filter=True, vad_parameters={"min_silence_duration_ms": 300})
+        segs = list(segs)
+        if not segs:
+            return "", None, None, None
+        text = " ".join(s.text.strip() for s in segs).strip()
+        lp = sum(s.avg_logprob for s in segs) / len(segs)
+        ns = max(s.no_speech_prob for s in segs)
+        cr = max(s.compression_ratio for s in segs)
+        return text, lp, ns, cr
+
+
+class RightOptionPoller(threading.Thread):
+    """Polls the right Option key (no event tap, so no extra permission) for double taps."""
+
+    def __init__(self, on_double):
+        super().__init__(daemon=True)
+        self.on_double = on_double
+        self.dt = vl.DoubleTap()
+
+    def run(self):
+        try:
+            import Quartz
+        except ImportError:
+            return
+        RIGHT_ALT = 0x40  # NX_DEVICERALTKEYMASK
+        OTHERS = (Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskControl
+                  | Quartz.kCGEventFlagMaskShift)
+        while True:
+            try:
+                f = Quartz.CGEventSourceFlagsState(Quartz.kCGEventSourceStateHIDSystemState)
+                pressed = bool(f & RIGHT_ALT) and not (f & OTHERS)
+                if self.dt.feed(time.monotonic(), pressed):
+                    self.on_double()
+            except Exception:
+                time.sleep(1)
+            time.sleep(0.02)
+
+
+def play(cue: str | None, enabled: bool):
+    path = SOUNDS.get(cue or "")
+    if enabled and path and sys.platform == "darwin" and os.path.exists(path):
+        subprocess.Popen(["afplay", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# --------------------------------------------------------------------- listener
+
+class Listener:
+    def __init__(self, d: str, mic=None, vad=None, transcriber_factory=None, clock=time.time):
+        self.d = d
+        self.mic = mic
+        self.vad = vad or Vad()
+        self.make_transcriber = transcriber_factory or (lambda model: Transcriber(model, d))
+        self.transcriber = None
+        self.clock = clock
+        self.gate = vl.Gate()
+        self.seg = vl.Segmenter()
+        self.cfg = vl.load_config(d)
+        self.double_tap = threading.Event()
+        self.last_heard, self.last_heard_at, self.error = "", 0.0, None
+        self.zero_since = None
+        self.told = set()
+        self._status_at = 0.0
+
+    # -- config & state ----------------------------------------------------
+    def set_session(self, active: bool):
+        cfg = vl.read_json(os.path.join(self.d, "config.json"), {}) or {}
+        cfg["session"] = {"active": active, "changed_at": self.clock()}
+        vl.write_json(os.path.join(self.d, "config.json"), cfg)
+
+    def refresh(self):
+        now = self.clock()
+        self.cfg = vl.load_config(self.d)
+        cue = self.gate.configure(self.cfg, now)
+        play(cue, self.cfg["sounds"])
+        claude = vl.read_json(os.path.join(self.d, "claude.json"), {}) or {}
+        self.gate.set_claude(bool(claude.get("busy")), now)
+        if self.gate.tick(now) == "session-timeout":
+            self.set_session(False)
+            play("stopped", self.cfg["sounds"])
+        vl.drop_stale(self.d, now)
+        vl.prune_claimed(self.d, now)
+        if self.double_tap.is_set():
+            self.double_tap.clear()
+            if self.cfg["mode"] == "session":
+                self.set_session(not self.gate.session_active)
+            elif self.cfg["mode"] == "wake":
+                self.gate.open_conversation(now)
+                play("listening", self.cfg["sounds"])
+
+    def want_mic(self) -> bool:
+        if not vl.owner_alive(self.d, self.clock()):
+            return False  # no Claude Code session holds voice right now
+        m = self.cfg["mode"]
+        return m == "wake" or (m == "session" and self.gate.session_active)
+
+    def write_status(self, force=False):
+        now = self.clock()
+        if not force and now - self._status_at < 1.0:
+            return
+        self._status_at = now
+        vl.write_json(os.path.join(self.d, "status.json"), {
+            "pid": os.getpid(), "updated_at": now, "mode": self.cfg["mode"],
+            "mic_open": bool(self.mic and self.mic.is_open),
+            "session_active": self.gate.session_active,
+            "conversation_open": self.gate.conversation_open(now),
+            "owner_alive": vl.owner_alive(self.d, now),
+            "input_device": getattr(self.mic, "device_name", ""),
+            "model": self.cfg["model"], "last_heard": self.last_heard,
+            "last_heard_at": self.last_heard_at, "error": self.error,
+        })
+
+    # -- audio -------------------------------------------------------------
+    def handle_frame(self, frame: bytes):
+        now = self.clock()
+        if now < vl.speaking_until(self.d):  # don't hear our own spoken replies
+            self.seg = vl.Segmenter()        # and drop anything half-heard when speech began
+            return
+        self._check_silence(frame, now)
+        utt = self.seg.feed(frame, self.vad(frame))
+        if utt:
+            self.handle_utterance(utt)
+
+    def _check_silence(self, frame: bytes, now: float):
+        if any(frame):
+            self.zero_since = None
+            return
+        self.zero_since = self.zero_since or now
+        if now - self.zero_since > 8 and "mic" not in self.told:
+            self.told.add("mic")
+            self.error = "microphone gives only silence (permission?)"
+            tell_claude("The microphone is giving pure silence. macOS has probably not given the app "
+                        "running Claude Code microphone access. Ask the person to allow it in System "
+                        "Settings › Privacy & Security › Microphone, then restart that app.")
+
+    def save_debug(self, pcm: bytes, text: str, why: str):
+        """With debug on, keep the last 20 utterances so the person can hear what it heard."""
+        import wave
+        dd = os.path.join(self.d, "debug")
+        os.makedirs(dd, exist_ok=True)
+        base = os.path.join(dd, time.strftime("%H%M%S-") + f"{int(self.clock() * 1000) % 1000:03d}")
+        with wave.open(base + ".wav", "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(pcm)
+        with open(base + ".txt", "w") as f:
+            f.write(f"{why}: {text}\n")
+        files = sorted(os.listdir(dd))
+        for old in files[:-40]:
+            try:
+                os.remove(os.path.join(dd, old))
+            except OSError:
+                pass
+
+    def handle_utterance(self, pcm: bytes):
+        if self.transcriber is None or self.transcriber.name != self.cfg["model"]:
+            self.transcriber = self.make_transcriber(self.cfg["model"])
+        t0 = time.monotonic()
+        text, lp, ns, cr = (list(self.transcriber(pcm)) + [None] * 4)[:4]
+        now = self.clock()
+        spoke = vl.speaking_info(self.d)
+        if spoke.get("text") and now - float(spoke.get("at", 0)) < 30 and vl.is_echo(text, spoke["text"]):
+            log(self.d, "heard an echo of our own reply, ignored")
+            return vl.Decision(why="echo")
+        dec = self.gate.decide(text, now, lp, ns, cr)
+        secs = len(pcm) / 2 / RATE
+        # Speech that wasn't for Claude stays out of the log unless debug is on.
+        shown = repr(text) if dec.deliver or self.cfg.get("debug") else f"<{len(text.split())} words>"
+        log(self.d, f"heard {shown} [{secs:.1f}s audio, {time.monotonic() - t0:.2f}s to transcribe, "
+                    f"logprob={lp}, no_speech={ns}, compression={cr}] -> {dec.why}")
+        if self.cfg.get("debug"):
+            try:
+                self.save_debug(pcm, text, dec.why)
+            except Exception:
+                pass
+        if dec.why not in ("noise", "ignored"):
+            self.last_heard, self.last_heard_at = text, now
+        if dec.why == "stop" and self.cfg["mode"] == "session":
+            self.set_session(False)
+        if dec.deliver and dec.text:
+            if vl.owner_alive(self.d, now):
+                vl.enqueue(self.d, dec.text, dec.why, now)
+            else:
+                log(self.d, "no session holds voice; dropped")
+                dec.sound = None
+        play(dec.sound, self.cfg["sounds"])
+        self.write_status(force=True)
+        return dec
+
+    # -- main loop -----------------------------------------------------------
+    def step(self):
+        self.refresh()
+        want = self.want_mic()
+        if hasattr(self.mic, "want_device") and self.mic.want_device != self.cfg.get("input_device", ""):
+            self.mic.close()
+            self.mic.want_device = self.cfg.get("input_device", "")
+        if want and not self.mic.is_open:
+            self.mic.open()
+            log(self.d, f"mic open: {getattr(self.mic, 'device_name', '') or 'default input'}")
+        elif not want and self.mic.is_open:
+            self.mic.close()
+            self.seg = vl.Segmenter()
+            log(self.d, "mic closed")
+        if self.mic.is_open:
+            for frame in self.mic.frames():
+                if len(frame) == FRAME_BYTES:
+                    self.handle_frame(frame)
+        else:
+            time.sleep(0.25)
+        self.write_status()
+
+
+def acquire_lock(d: str):
+    """Only one listener per Mac, even with several Claude Code sessions open."""
+    f = open(os.path.join(d, "listener.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def main():
+    d = vl.voice_dir()
+    if "--warmup" in sys.argv:
+        Transcriber(vl.load_config(d)["model"], d)
+        print("speech model ready")
+        return
+    lock = None
+    while lock is None:  # another session owns the mic; wait our turn
+        lock = acquire_lock(d)
+        if lock is None:
+            time.sleep(5)
+    listener = Listener(d, mic=Mic(vl.load_config(d).get("input_device", "")))
+    if listener.cfg["double_tap"]:
+        RightOptionPoller(listener.double_tap.set).start()
+    log(d, f"listener started, mode={listener.cfg['mode']}")
+    while True:
+        try:
+            listener.step()
+        except Exception as e:
+            listener.error = f"{type(e).__name__}: {e}"
+            log(d, traceback.format_exc())
+            if "crash" not in listener.told:
+                listener.told.add("crash")
+                tell_claude(f"The voice listener hit an error and is retrying: {listener.error}. "
+                            "Details are in ~/.quickhands/voice/listener.log.")
+            try:
+                listener.mic.close()
+            except Exception:
+                pass
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    main()

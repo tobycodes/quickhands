@@ -1,0 +1,28 @@
+{
+  "name": "quickhands",
+  "displayName": "Quickhands",
+  "version": "0.2.0",
+  "description": "Hands-free Mac control: say “Claude, …” and it drives your apps. Batched screen actions, on-device wake word and voice, spoken replies, and a spoken-yes guard for risky steps.",
+  "author": {
+    "name": "TobyScript"
+  },
+  "license": "MIT",
+  "network": {
+    "hosts": [
+      "pypi.org",
+      "files.pythonhosted.org",
+      "huggingface.co",
+      "cdn-lfs.huggingface.co"
+    ]
+  },
+  "keywords": [
+    "voice",
+    "computer-use",
+    "macos",
+    "accessibility",
+    "automation",
+    "wake-word"
+  ],
+  "homepage": "https://github.com/tobycodes/quickhands",
+  "repository": "https://github.com/tobycodes/quickhands"
+}

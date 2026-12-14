@@ -1,0 +1,21 @@
+{
+  "description": "quickhands: guard and auto-approve for the screen tools, speech delivery between tool calls, and the voice mod",
+  "modules": ["./voice.js"],
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__plugin_quickhands_screen__.*",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\"", "timeout": 5 }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/voice_inject.py\"", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}

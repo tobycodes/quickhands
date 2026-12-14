@@ -1,0 +1,12 @@
+[
+  {
+    "name": "screen-watch",
+    "command": "uv run --quiet --script \"${CLAUDE_PLUGIN_ROOT}/server/watch.py\" \"${CLAUDE_PLUGIN_DATA}\"",
+    "description": "Screen events Claude didn't cause: dialogs, new windows, app switches, the person taking the mouse"
+  },
+  {
+    "name": "voice",
+    "command": "uv run --quiet --script \"${CLAUDE_PLUGIN_ROOT}/server/listen.py\"",
+    "description": "On-device voice listener: wake word or session mode; reports only problems such as microphone permission"
+  }
+]

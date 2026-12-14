@@ -1,0 +1,14 @@
+{
+  "name": "quickhands",
+  "description": "Hands-free Mac control for Claude Code: talk to Claude and it drives your apps.",
+  "owner": { "name": "TobyScript" },
+  "plugins": [
+    {
+      "name": "quickhands",
+      "source": "./quickhands",
+      "description": "Say “Claude, …” and it drives your Mac: fast batched screen control, an on-device wake word, spoken replies, and a guard that asks out loud before anything risky.",
+      "category": "productivity",
+      "tags": ["voice", "computer-use", "macos", "accessibility", "automation"]
+    }
+  ]
+}
