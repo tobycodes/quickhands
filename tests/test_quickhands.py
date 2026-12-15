@@ -292,3 +292,10 @@ def test_interrupt_stops_batch(tmp_path, monkeypatch):
     out = server.act([{"type": "a"}, {"key": "tab"}, {"type": "b"}], observe="none")
     assert "Ran 1/3 actions" in out[0] and "interrupted by voice" in out[0]
     assert b.text == "a"
+
+
+def test_each_claude_session_keeps_its_own_screen_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-a")
+    mine = rules.state_path(str(tmp_path))
+    theirs = rules.state_path(str(tmp_path), session="session-b")
+    assert mine != theirs and mine == rules.state_path(str(tmp_path), session="session-a")

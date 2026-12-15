@@ -306,11 +306,13 @@ class Gate:
 
     def decide(self, text: str, now: float, avg_logprob=None, no_speech_prob=None,
                compression_ratio=None, speaking: bool = False, barge_in: bool = False,
-               reply: str = "", level_dbfs: float | None = None) -> Decision:
+               reply: str = "", level_dbfs: float | None = None, began_at: float | None = None) -> Decision:
         """barge_in: the mic can't hear the Mac's reply, so speech during it is the person cutting in.
 
         reply and level_dbfs: the reply playing and the speech's loudness, to tell leftover echo from the person.
+        began_at: when the person started speaking, so a long answer begun inside the reply window still counts.
         """
+        window_open = self.conversation_open(now if began_at is None else min(began_at, now))
         if self.mode == "off":
             return Decision(why="ignored")
         if is_noise(text, avg_logprob, no_speech_prob, compression_ratio):
@@ -319,7 +321,7 @@ class Gate:
             return Decision(why="probably echo", reason=reason)
         addressed, rest = self.matcher.match(text)
 
-        if STOP_RE.match(text.strip()) and (addressed or self.session_active or self.conversation_open(now)):
+        if STOP_RE.match(text.strip()) and (addressed or self.session_active or window_open):
             self.conversation_until = 0
             self.session_active = False
             return Decision(why="stop", sound="stopped")
@@ -333,12 +335,12 @@ class Gate:
         if speaking and not barge_in:  # the mic hears the Mac too, so only an interrupt gets through
             return Decision(why="ignored")
 
-        decision = self._decide_by_mode(text, now, addressed, rest)
+        decision = self._decide_by_mode(text, now, addressed, rest, window_open)
         if barge_in and decision.deliver:
             decision.interrupt = self.claude_busy
         return decision
 
-    def _decide_by_mode(self, text: str, now: float, addressed: bool, rest: str) -> Decision:
+    def _decide_by_mode(self, text: str, now: float, addressed: bool, rest: str, window_open: bool) -> Decision:
         if self.mode == "session":
             if not self.session_active:
                 return Decision(why="ignored")
@@ -351,7 +353,7 @@ class Gate:
             if not rest or is_noise(rest):
                 return Decision(why="wake-only", sound="listening")
             return Decision(True, rest, "wake", "sent")
-        if self.conversation_open(now):
+        if window_open:
             self.open_conversation(now)
             return Decision(True, text.strip(), "follow-up", "sent")
         return Decision(why="ignored")

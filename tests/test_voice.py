@@ -1218,3 +1218,51 @@ def test_a_loud_cut_in_gets_through_whatever_the_transcriber_made_of_it(text, lo
     g.note_spoken(100)
     d = g.decide(text, 50, logprob, no_speech, speaking=True, barge_in=True, reply=GRIPPER_REPLY, level_dbfs=level)
     assert d.deliver
+
+
+def test_a_long_answer_that_starts_inside_the_reply_window_is_delivered():
+    g = vl.Gate(mode="wake")
+    g.note_spoken(100)
+    d = g.decide("so what I mean is the classroom should come first", 100 + g.follow_up_s + 15, -0.1, 0.01,
+                 began_at=102)
+    assert d.deliver and d.why == "follow-up"
+
+
+def test_an_answer_that_starts_after_the_reply_window_still_needs_the_wake_word():
+    g = vl.Gate(mode="wake")
+    g.note_spoken(100)
+    assert not g.decide("what time is it", 100 + g.follow_up_s + 15, -0.1, 0.01,
+                        began_at=100 + g.follow_up_s + 1).deliver
+
+
+def test_mic_stays_open_while_a_reply_plays_through_it(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    clock = [5000.0]
+    make_owner(vdir, 5000.0)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: None,
+                        clock=lambda: clock[0])
+    L.step()
+    clock[0] += vl.OWNER_STALE_S + 1          # a heartbeat gap in the middle of a spoken reply
+    vl.write_json(os.path.join(vdir, "speaking.json"), {"at": clock[0] - 5, "until": clock[0] + 10, "text": "hi"})
+    L.step()
+    assert mic.is_open
+    clock[0] += 11
+    L.step()
+    assert not mic.is_open
+
+
+def test_mic_stays_open_while_the_speak_worker_is_still_playing(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    clock = [5000.0]
+    make_owner(vdir, 5000.0)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: None,
+                        clock=lambda: clock[0])
+    L.step()
+    clock[0] += vl.OWNER_STALE_S + 1
+    vl.write_json(os.path.join(vdir, "speaking.json"), {"at": clock[0] - 5, "until": 0, "pid": os.getpid(), "text": "hi"})
+    L.step()
+    assert mic.is_open

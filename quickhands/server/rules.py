@@ -25,8 +25,11 @@ def data_dir() -> str:
     return d
 
 
-def state_path(d: str | None = None) -> str:
-    return os.path.join(d or data_dir(), STATE_NAME)
+def state_path(d: str | None = None, session: str | None = None) -> str:
+    """One state file per Claude Code session, so a session's watcher only reports on its own actions."""
+    session = session or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    name = f"state-{session}.json" if session else STATE_NAME
+    return os.path.join(d or data_dir(), name)
 
 
 def load_state(path: str) -> dict:

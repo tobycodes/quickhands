@@ -460,6 +460,21 @@ class Listener:
         """The reply plays through voiceio with voice processing on, so the mic doesn't hear it."""
         return self.voice_processing and spoke.get("via") == "voiceio"
 
+    def reply_playing(self) -> bool:
+        """voiceio also plays the reply, so closing it mid-sentence would cut the Mac off."""
+        spoke = vl.speaking_info(self.d)
+        if self.clock() < float(spoke.get("until") or 0):
+            return True
+        try:
+            os.kill(int(spoke.get("pid") or 0), 0)  # the speak worker lives until its last word has played
+            return bool(spoke.get("pid"))
+        except (OSError, ValueError):
+            return False
+
+    def why_mic_unwanted(self) -> str:
+        hb = vl.read_json(os.path.join(self.d, "owner.json"), {}) or {}
+        return f"mode={self.cfg['mode']}, owner heartbeat {self.clock() - float(hb.get('at', 0)):.1f}s old"
+
     def want_mic(self) -> bool:
         if not vl.owner_alive(self.d, self.clock()):
             return False  # no Claude Code session holds voice right now
@@ -550,7 +565,7 @@ class Listener:
 
         level = vl.speech_level_dbfs(pcm, voiced)
         dec = self.gate.decide(text, now, lp, ns, cr, speaking=speaking, barge_in=barge_in,
-                               reply=spoke.get("text", ""), level_dbfs=level)
+                               reply=spoke.get("text", ""), level_dbfs=level, began_at=ended_at - secs)
         verdict = f"{dec.why} ({dec.reason})" if dec.reason else dec.why
         # Speech that wasn't for Claude stays out of the log unless debug is on.
         shown = repr(text) if dec.deliver or self.cfg.get("debug") else f"<{len(text.split())} words>"
@@ -613,10 +628,10 @@ class Listener:
         if want and not self.mic.is_open:
             self.mic.open()
             log(self.d, f"mic open: {getattr(self.mic, 'device_name', '') or 'default input'}")
-        elif not want and self.mic.is_open:
+        elif not want and self.mic.is_open and not self.reply_playing():
             self.mic.close()
             self.seg = vl.Segmenter()
-            log(self.d, "mic closed")
+            log(self.d, f"mic closed ({self.why_mic_unwanted()})")
 
     def read_mic(self):
         if not self.mic.is_open:
