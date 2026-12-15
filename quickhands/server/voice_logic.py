@@ -128,7 +128,7 @@ HALLUCINATIONS = {
 }
 
 
-INTERRUPT_WORDS = r"(?:stop|wait|hold on|hang on|cancel|never ?mind)"
+INTERRUPT_WORDS = r"(?:stop|pause|wait|hold on|hang on|cancel|never ?mind)"
 
 
 def parse_interrupt(text: str, wake_words=("claude",)) -> str | None:
@@ -509,6 +509,18 @@ def strip_echo_prefix(heard: str, spoken: str) -> str:
         if m.group().lower() not in said:
             return heard[m.start():].strip()
     return ""
+
+
+def interrupt_in_speech(heard: str, spoken: str) -> str | None:
+    """`heard` from its first interrupt word that the Mac's reply doesn't say itself, or None.
+
+    Short pieces cut while the Mac talks mix its (often misheard) words with the person's.
+    """
+    said = " " + " ".join(_words(spoken)) + " "
+    for m in re.finditer(rf"\b{INTERRUPT_WORDS}\b", heard, re.I):
+        if f" {' '.join(_words(m.group()))} " not in said:
+            return heard[m.start():].strip()
+    return None
 
 
 def is_echo(heard: str, spoken: str) -> bool:

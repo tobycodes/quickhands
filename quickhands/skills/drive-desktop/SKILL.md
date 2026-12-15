@@ -12,8 +12,8 @@ description: How to control the Mac quickly with the quickhands tools (look, act
 - They may not be looking at the screen. Reply with `speak` in one short sentence: what you're
   about to do, a quick question, or that you're done. Keep the written reply short too.
 - Never say the wake word ("Claude") in a spoken reply: the microphone could hear it. Don't open
-  a spoken reply with "stop", "wait", "hold on", "hang on", "cancel" or "never mind" either: said
-  first, those words cut you off.
+  a spoken reply with "stop", "pause", "wait", "hold on", "hang on", "cancel" or "never mind"
+  either: said first, those words cut you off.
 - If a message says you were interrupted mid-task, say in one sentence where you stopped and
   whether anything was left half-done, then do what they asked.
 - Only the session where the person ran `/quickhands` talks out loud. If `speak` is refused

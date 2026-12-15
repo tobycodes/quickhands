@@ -651,3 +651,106 @@ def test_listener_hears_interrupt_running_into_the_reply(vdir, monkeypatch):
     mic.pending = speech(150); L.step()     # one unbroken stretch: the Mac's voice, then the person's
     items = vl.claim_all(vdir)
     assert items and items[0].get("interrupt")
+
+
+def test_listener_ignores_echo_of_the_end_of_a_long_reply(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    reply = "Diffusion Policy draws the motion out of noise, and the install is running in the background."
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": time.time() - 2, "text": reply, "at": time.time() - 40})
+    make_owner(vdir, time.time() + 3600)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: ScriptedTranscriber(
+        ["out of noise and the install is running in the background"]))
+    mic.pending = speech(); L.step()
+    assert vl.claim_all(vdir) == []
+
+
+def test_listener_hears_an_answer_that_repeats_words_of_the_question(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    question = "Should I add it to your Google calendar, or to the Reminders app on this Mac?"
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": time.time() - 5, "text": question, "at": time.time() - 12})
+    make_owner(vdir, time.time() + 3600)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: ScriptedTranscriber(
+        ["the Google calendar please"]))
+    mic.pending = speech(); L.step()
+    assert [m["text"] for m in vl.claim_all(vdir)] == ["the Google calendar please"]
+
+
+def test_listener_cuts_short_pieces_even_mid_segment(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    make_owner(vdir, time.time() + 3600)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: None)
+    L.step()
+    for _ in range(20):
+        L.handle_frame(FRAME)                # the Mac's voice has already opened a segment
+    assert L.seg.active
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": time.time() + 60, "text": "Okay, I am opening Mail now.", "at": time.time()})
+    L.handle_frame(FRAME)
+    assert L.seg.max_frames == 50
+
+
+def test_listener_keeps_short_pieces_after_noticing_the_new_reply(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    make_owner(vdir, time.time() + 3600)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: None)
+    L.step()
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": time.time() + 60, "text": "Okay, I am opening Mail now.", "at": time.time()})
+    L.handle_frame(FRAME)                    # the frame loop sees the reply before refresh does
+    mic.pending = [FRAME] * 5; L.step()
+    assert L.seg.max_frames == 50
+
+
+def test_listener_hears_interrupt_amid_misheard_reply(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": time.time() + 60, "text": "Okay, I am opening Mail now.", "at": time.time()})
+    vl.write_json(os.path.join(vdir, "claude.json"), {"busy": True})
+    make_owner(vdir, time.time() + 3600)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: ScriptedTranscriber(
+        ["Okay I am openning Mal now stop"]))
+    mic.pending = speech(); L.step()
+    assert [(i["text"], i.get("interrupt")) for i in vl.claim_all(vdir)] == [("stop", True)]
+    assert vl.speaking_until(vdir) == 0
+
+
+def test_listener_ignores_reply_that_says_stop(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": time.time() + 60, "text": "I'll stop the server now.", "at": time.time()})
+    vl.write_json(os.path.join(vdir, "claude.json"), {"busy": True})
+    make_owner(vdir, time.time() + 3600)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: ScriptedTranscriber(
+        ["Ill stop the sever now"]))
+    mic.pending = speech(); L.step()
+    assert vl.claim_all(vdir) == [] and vl.speaking_until(vdir) > time.time()
+
+
+def test_pause_interrupts_while_busy():
+    g = vl.Gate(mode="wake")
+    g.set_claude(True, 0)
+    assert g.decide("pause", 1).interrupt
+
+
+@pytest.mark.parametrize("heard, reply, left", [
+    ("Okay I am openning Mal now stop", "Okay, I am opening Mail now.", "stop"),
+    ("now hold on, open Notes", "Okay, I am opening Mail now.", "hold on, open Notes"),
+    ("Ill stop the sever now", "I'll stop the server now.", None),
+    ("stopwatch is open", "The stopwatch is open.", None),
+])
+def test_interrupt_in_speech(heard, reply, left):
+    assert vl.interrupt_in_speech(heard, reply) == left

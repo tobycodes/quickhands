@@ -27,7 +27,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
+import re
 import sys
+import threading
 import time
 import traceback
 
@@ -38,6 +41,7 @@ from PIL import Image  # noqa: E402
 
 import permissions  # noqa: E402
 import rules  # noqa: E402
+import speak_worker  # noqa: E402
 import voice_logic as vl  # noqa: E402
 from vision import changed_bbox, changed_fraction, to_jpeg, wait_settled  # noqa: E402
 
@@ -159,7 +163,8 @@ def _observe(mode, pre_small, post_small, find=None):
 
 
 _checked = False
-_speaker = None
+_speech_queue: queue.Queue = queue.Queue()
+_kokoro_download_started = False
 
 
 def _ready_note() -> str:
@@ -345,36 +350,123 @@ def speak(text: str, rate_wpm: int = 210) -> str:
     question, or say you're done, in a sentence or two. Never say the wake word ("Claude")
     in a reply. The microphone is muted while the Mac speaks.
     """
-    global _speaker
-    text = " ".join(str(text).split())[:600]
+    text = _trim_to_last_sentence(" ".join(str(text).split()))
     if not text:
         return "Nothing to say."
     d = vl.voice_dir()
     if not vl.load_config(d)["speak"]:
         return "Spoken replies are off (/listen speak off). Say this in your text reply instead."
-    path = os.path.join(d, "speaking.json")
-    now = time.time()
-    # Mute generously up front; the thread below tightens it to when `say` really ends.
-    vl.write_json(path, {"until": now + vl.estimate_speech_seconds(text, rate_wpm) + 1.5,
-                         "text": text, "at": now})
     if sys.platform != "darwin":
+        _mute_while_speaking(text, rate_wpm, d)
         return f"(not on macOS, would have said: {text})"
-    if _speaker is not None and _speaker.poll() is None:
-        _speaker.terminate()
-    import subprocess
-    import threading
-    proc = subprocess.Popen(["say", "-r", str(int(rate_wpm)), text],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    _speaker = proc
+
+    _speech_queue.put((text, rate_wpm, d))
+    return "Speaking."
+
+
+MAX_SPOKEN_CHARS = 2000
+
+
+def _trim_to_last_sentence(text: str) -> str:
+    if len(text) <= MAX_SPOKEN_CHARS:
+        return text
+
+    head = text[:MAX_SPOKEN_CHARS + 1]
+    sentence_ends = [m.start() for m in re.finditer(r"(?<=[.!?])\s", head)]
+    if sentence_ends:
+        return head[:sentence_ends[-1]]
+    return head.rsplit(" ", 1)[0]
+
+
+def _play_queued_replies() -> None:
+    """Speak queued replies one at a time, so a reply in several chunks plays in order."""
+    while True:
+        text, rate_wpm, d = _speech_queue.get()
+        try:
+            if _play_reply(text, rate_wpm, d) == "interrupted":
+                _drop_queued_replies()
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+        finally:
+            _speech_queue.task_done()
+
+
+def _play_reply(text: str, rate_wpm: int, d: str) -> str:
+    """Speak one reply and wait for it to end. Returns "interrupted" if the person stopped it."""
+    started_at = _mute_while_speaking(text, rate_wpm, d)
+    proc = _start_speech(text, rate_wpm, d)
+    path = os.path.join(d, "speaking.json")
     vl.write_json(path, {**vl.speaking_info(d), "pid": proc.pid})  # lets a spoken "stop" cut it off
 
-    def unmute_after_exit():
-        proc.wait()
-        info = vl.speaking_info(d)
-        if info.get("at") == now:  # a newer reply hasn't taken over
-            vl.write_json(path, {**info, "until": time.time() + 0.8})
-    threading.Thread(target=unmute_after_exit, daemon=True).start()
-    return "Speaking."
+    code = proc.wait()
+    info = vl.speaking_info(d)
+    # The listener's "stop" SIGTERMs the pid and zeroes until. uv reports a SIGTERM as 143.
+    interrupted = code < 0 or code == 143 or info.get("until") == 0
+    if info.get("at") == started_at:
+        vl.write_json(path, {**info, "until": time.time() + 0.8})
+    return "interrupted" if interrupted else "finished"
+
+
+def _mute_while_speaking(text: str, rate_wpm: int, d: str) -> float:
+    """Mute the microphone generously, covering Kokoro's model load. Returns the reply's start time."""
+    now = time.time()
+    vl.write_json(os.path.join(d, "speaking.json"),
+                  {"until": now + vl.estimate_speech_seconds(text, rate_wpm) + 4, "text": text, "at": now})
+    return now
+
+
+def _drop_queued_replies() -> None:
+    while True:
+        try:
+            _speech_queue.get_nowait()
+        except queue.Empty:
+            return
+        _speech_queue.task_done()
+
+
+def _start_speech(text: str, rate_wpm: int, d: str):
+    """Start the process that speaks `text`: the Kokoro worker, or the Mac's `say` when the
+    config's voice is "mac" or Kokoro can't run yet."""
+    voice = (vl.read_json(os.path.join(d, "config.json"), {}) or {}).get("voice") or "kokoro"
+
+    if voice != "mac" and _kokoro_ready(d):
+        name = speak_worker.DEFAULT_VOICE if voice == "kokoro" else voice
+        # 210 wpm, speak()'s default, maps to Kokoro's natural pace.
+        cmd = _worker_command() + ["--voice", name, "--speed", f"{rate_wpm / 210:.2f}", "--", text]
+        try:
+            return _spawn(cmd, d)
+        except OSError:
+            pass
+
+    return _spawn(["say", "-r", str(int(rate_wpm)), text], d)
+
+
+def _kokoro_ready(d: str) -> bool:
+    """True once Kokoro's model is on disk. Until then, start its one-time download."""
+    global _kokoro_download_started
+    if all(os.path.exists(p) for p in speak_worker.model_paths(speak_worker.models_dir())):
+        return True
+
+    if not _kokoro_download_started:
+        _kokoro_download_started = True
+        try:
+            _spawn(_worker_command() + ["--warmup"], d)
+        except OSError:
+            pass
+    return False
+
+
+def _worker_command() -> list[str]:
+    return ["uv", "run", "--quiet", "--script", os.path.join(os.path.dirname(__file__), "speak_worker.py")]
+
+
+def _spawn(cmd: list[str], d: str):
+    import subprocess
+    with open(os.path.join(d, "speaker.log"), "a") as log:
+        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log)
+
+
+threading.Thread(target=_play_queued_replies, daemon=True).start()
 
 
 @mcp.tool()

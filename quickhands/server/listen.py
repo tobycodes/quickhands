@@ -276,7 +276,7 @@ class Listener:
         if mark == self._spoke_mark:
             return
         if mark[0] != self._spoke_mark[0]:
-            self.seg = vl.Segmenter()
+            self.seg, self._short_segments = vl.Segmenter(), False  # match_segments_to_speech picks the size
         self._spoke_mark = mark
         self.gate.note_spoken(float(spoke.get("until") or 0))
 
@@ -324,7 +324,8 @@ class Listener:
         """While the Mac talks, its voice never pauses long enough to end an utterance, so an
         interrupt would be buried in it. Short pieces let "hold on" surface within a second or two."""
         short = now < vl.speaking_until(self.d) + 0.5
-        if short == self._short_segments or self.seg.active:
+        # Audio already buffered when a reply starts is our own voice, but a person's words must not be cut.
+        if short == self._short_segments or (self.seg.active and not short):
             return
         self._short_segments = short
         self.seg = vl.Segmenter(end_silence=8, max_frames=50) if short else vl.Segmenter()
@@ -367,11 +368,14 @@ class Listener:
         spoke = vl.speaking_info(self.d)
         speaking = now < float(spoke.get("until") or 0) + 0.5
         if speaking:
-            text = vl.strip_echo_prefix(text, spoke.get("text", ""))
+            reply = spoke.get("text", "")
+            text = vl.interrupt_in_speech(text, reply) or vl.strip_echo_prefix(text, reply)
             if not text:
                 log(self.d, "heard an echo of our own reply, ignored")
                 return vl.Decision(why="echo")
-        elif spoke.get("text") and now - float(spoke.get("at", 0)) < 30 and vl.is_echo(text, spoke["text"]):
+        # Only audio that began before the reply finished can be its echo, so a short answer that repeats the question's words still gets through.
+        elif (spoke.get("text") and now - len(pcm) / 2 / RATE < float(spoke.get("until") or spoke.get("at") or 0) + 1
+              and vl.is_echo(text, spoke["text"])):
             log(self.d, "heard an echo of our own reply, ignored")
             return vl.Decision(why="echo")
         dec = self.gate.decide(text, now, lp, ns, cr, speaking=speaking)

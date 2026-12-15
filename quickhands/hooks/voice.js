@@ -184,6 +184,7 @@ const HELP = [
   '/listen mic MacBook           use the input whose name contains this (empty = macOS default)',
   '/listen debug on|off          keep the last 20 heard clips in ~/.quickhands/voice/debug',
   '/listen speak on|off          read Claude’s replies aloud, or answer in text only',
+  '/listen voice kokoro|mac|af_bella   reply voice: Kokoro (natural, on-device), the Mac’s own, or a Kokoro voice name',
   '/listen status    what the listener is doing',
 ].join('\n')
 
@@ -279,6 +280,12 @@ export function register(on) {
       return { text: rest === 'on'
         ? 'Spoken replies on: Claude answers out loud.'
         : 'Spoken replies off: Claude answers in text. It still hears you.' }
+    }
+    if (sub === 'voice' && rest) {
+      await writeConfig($, { voice: rest })
+      return { text: rest === 'mac'
+        ? 'Voice: the Mac’s own (say).'
+        : 'Voice: Kokoro' + (rest === 'kokoro' ? '' : ' (' + rest + ')') + '. The first reply downloads it (about 350 MB) and uses the Mac’s voice meanwhile.' }
     }
     if (sub === 'mic') {
       await writeConfig($, { input_device: rest })

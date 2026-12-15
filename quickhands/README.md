@@ -42,13 +42,14 @@ No app can switch these on by itself. That's macOS protecting you. If a prompt d
 | **Off** | Not listening. This is the state until you first run `/quickhands`. | `/listen off` or `/quickhands off` |
 
 - **Voice belongs to one session**: the one where you last ran `/quickhands`. Only that session hears you, talks back and skips approval prompts. Your other Claude Code sessions stay normal, and their status line says voice is elsewhere. Run `/quickhands` in another session to move voice there. When that session closes, the mic turns off within a few seconds.
-- **Interrupt any time.** Start with “stop”, “wait”, “hold on”, “hang on”, “cancel” or “never mind” while Claude is talking or working, and it stops right away. Whatever you say next becomes its new instruction: “stop, open Mail instead”. The word only counts at the start, so “don't stop the server” is an ordinary request.
+- **Interrupt any time.** Start with “stop”, “pause”, “wait”, “hold on”, “hang on”, “cancel” or “never mind” while Claude is talking or working, and it stops right away. Whatever you say next becomes its new instruction: “stop, open Mail instead”. While Claude is working the word only counts at the start, so “don't stop the server” is an ordinary request. While the Mac is speaking, the word counts anywhere you say it, unless the reply itself says it.
 - After Claude answers out loud, you can reply without the wake word for 20 s.
 - “Stop listening” ends a session or the follow-up window.
 - In wake mode, double-tapping right ⌥ opens the follow-up window without saying the wake word.
 - `/listen words claude,jarvis` changes the wake word. `/listen model base.en` trades accuracy for speed (`tiny.en`, `base.en`, `small.en`, `medium.en`, `large-v3-turbo`).
 - `/listen status` shows what it last heard and which microphone it uses. `/listen mic MacBook` picks a specific input; `/listen debug on` keeps the last 20 clips it heard (on your Mac only) so you can play them back.
 - `/listen speak off` stops Claude talking back: it still hears you and answers in text. `/listen speak on` turns spoken replies back on.
+- Claude talks back with Kokoro, an open-source voice that runs on your Mac. The first reply downloads it (about 350 MB, once) and uses the Mac's own voice until it's ready. `/listen voice mac` switches to the Mac's own voice, `/listen voice kokoro` switches back, and a Kokoro voice name such as `/listen voice bf_emma` picks a different Kokoro voice.
 - You'll hear a *tink* when it's listening, a *pop* when it sent your words to Claude, and a *bottle* when a session ends.
 
 ## Safety
@@ -60,7 +61,7 @@ No app can switch these on by itself. That's macOS protecting you. If a prompt d
 
 ## Privacy
 
-Speech is turned into text **on your Mac** with Whisper (faster-whisper). Audio is never sent anywhere, and never saved unless you turn on `/listen debug on`, which keeps the last 20 clips on your Mac. Only the text of what you said to Claude reaches Claude, like typed messages, and it's kept on your Mac for 10 minutes (to check a spoken yes) before it's deleted. In wake mode, everything else the mic hears is transcribed locally and thrown away: the log notes that something was heard, not what. The orange mic dot stays on while it listens. Use session mode if you'd rather the mic only be open when you ask.
+Speech is turned into text **on your Mac** with Whisper (faster-whisper), and Claude's spoken replies are made on your Mac too, with Kokoro. Audio is never sent anywhere, and never saved unless you turn on `/listen debug on`, which keeps the last 20 clips on your Mac. Only the text of what you said to Claude reaches Claude, like typed messages, and it's kept on your Mac for 10 minutes (to check a spoken yes) before it's deleted. In wake mode, everything else the mic hears is transcribed locally and thrown away: the log notes that something was heard, not what. The orange mic dot stays on while it listens. Use session mode if you'd rather the mic only be open when you ask.
 
 ## How it's fast
 
@@ -111,6 +112,7 @@ claude plugin validate ./quickhands
 | `server/server.py` | MCP tools: look, act, wait_for, speak, setup |
 | `server/mac.py` | macOS screen capture, input events, Accessibility tree |
 | `server/listen.py` | Voice listener (runs as a monitor): mic, VAD, Whisper, wake word |
+| `server/speak_worker.py` | Speaks one reply with Kokoro, sentence by sentence |
 | `server/voice_logic.py` | Wake words, follow-up and session rules, segmenter, inbox (pure, tested) |
 | `server/permissions.py` | Checks and requests macOS permissions |
 | `server/watch.py` | Screen watcher (runs as a monitor) |
