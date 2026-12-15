@@ -10,7 +10,11 @@
 
 server.speak() starts one worker per reply. It speaks sentence by sentence, synthesising the
 next sentence while the current one plays, so the first words come quickly. SIGTERM stops
-the sound at once, which is how a spoken "stop" cuts a reply off.
+the sound at once, which is how a spoken "stop" cuts a reply off. It prints "until <time>"
+when its sound ends, so the listener can hear an answer at once.
+
+When the listener's voiceio helper is running, the sound plays through it, so the microphone
+can cancel it, and the worker also prints "at <time>" when the sound really starts.
 
 Usage: speak_worker.py [--voice af_heart] [--speed 1.0] -- TEXT   (or the text on stdin)
        speak_worker.py --warmup            download the model once and synthesise a word silently
@@ -21,7 +25,10 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import signal
+import socket
 import sys
+import threading
 import time
 import urllib.request
 
@@ -47,7 +54,8 @@ def main():
         return
 
     text = " ".join(args.text) or sys.stdin.read()
-    speak(kokoro, split_sentences(text), voice, args.speed, play=not args.dry_run, started=started)
+    speak(kokoro, split_sentences(text), voice, args.speed, play=not args.dry_run, started=started,
+          helper_socket=vl.voiceio_socket(vl.voice_dir()))
 
 
 def parse_args():
@@ -93,7 +101,13 @@ def split_sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.!?…])\s+", text.strip()) if s]
 
 
-def speak(kokoro, sentences: list[str], voice: str, speed: float, play: bool, started: float) -> None:
+def speak(kokoro, sentences: list[str], voice: str, speed: float, play: bool, started: float,
+          helper_socket: str | None = None) -> None:
+    helper = connect_to_helper(helper_socket) if play and helper_socket else None
+    if helper:
+        speak_through_helper(helper, helper_socket, kokoro, sentences, voice, speed)
+        return
+
     import sounddevice as sd
 
     for i, sentence in enumerate(sentences, 1):
@@ -107,9 +121,83 @@ def speak(kokoro, sentences: list[str], voice: str, speed: float, play: bool, st
 
         sd.wait()  # the previous sentence finishes while this one was synthesised
         sd.play(pad_end(samples, rate), rate)
+        if i == len(sentences):
+            print(f"until {time.time() + sd.get_stream().latency + len(samples) / rate:.3f}", flush=True)
 
     if play:
         sd.wait()
+
+
+def connect_to_helper(socket_path: str) -> socket.socket | None:
+    """A connection to the listener's voiceio helper, or None when it isn't running."""
+    helper = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        helper.settimeout(1)
+        helper.connect(socket_path)
+        helper.sendall(b"PING\n")
+        if helper.recv(5) == b"PONG\n":
+            helper.settimeout(None)
+            return helper
+    except OSError:
+        pass
+    helper.close()
+    return None
+
+
+def speak_through_helper(helper: socket.socket, socket_path: str, kokoro, sentences: list[str], voice: str,
+                         speed: float) -> None:
+    """Queue each sentence in voiceio as soon as it is synthesised, and report when the sound starts and ends."""
+    if not sentences:
+        return
+
+    stop_helper_on_sigterm(socket_path)
+    playback_over = threading.Event()
+    threading.Thread(target=report_playback, args=(helper, str(len(sentences) - 1), playback_over),
+                     daemon=True).start()
+
+    for i, sentence in enumerate(sentences):
+        samples, rate = kokoro.create(sentence, voice=voice, speed=speed)
+        if playback_over.is_set():  # the listener stopped the reply, or the helper went away
+            return
+        header = f"PLAY {i} {rate} {len(samples)}\n".encode()
+        helper.sendall(header + samples.astype("<f4").tobytes())
+
+    playback_over.wait()
+
+
+def report_playback(helper: socket.socket, last_id: str, playback_over: threading.Event) -> None:
+    try:
+        for line in helper.makefile("r"):
+            event, item_id, at = line.split()
+            if event == "STARTED" and item_id == "0":
+                print(f"at {at}", flush=True)
+            elif event == "FINISHED" and item_id == last_id:
+                print(f"until {at}", flush=True)
+                return
+            elif event == "STOPPED":
+                return
+    finally:
+        playback_over.set()
+
+
+def stop_helper_on_sigterm(socket_path: str) -> None:
+    """The helper plays what is queued until told to stop, even after this worker has gone."""
+    def stop(signum, frame):
+        stop_playback(socket_path)
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, stop)
+
+
+def stop_playback(socket_path: str) -> None:
+    """Tell voiceio to drop everything it is playing or has queued."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as helper:
+            helper.settimeout(1)
+            helper.connect(socket_path)
+            helper.sendall(b"STOP\n")
+    except OSError:
+        pass
 
 
 TAIL_SILENCE_S = 0.3

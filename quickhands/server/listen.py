@@ -12,7 +12,11 @@
 
 Microphone → voice activity detection → on-device Whisper → wake word / session
 rules → inbox. The quickhands mod and PostToolUse hook hand the inbox to Claude.
-Nothing you say leaves the Mac. Audio is written to disk only with /listen debug on.
+Nothing you say leaves the Mac. Audio is written to disk only with /listen debug on, and for
+speech heard over an echo-cancelled reply, kept in voice/debug to calibrate the echo checks.
+
+On macOS the microphone is the voiceio helper, which also plays the spoken replies, so macOS
+voice processing cancels them from what the mic hears and the person can talk over them.
 
 It prints to stdout (which reaches Claude) only when something needs fixing, such
 as microphone permission. Everything else goes to ~/.quickhands/voice/listener.log.
@@ -23,6 +27,7 @@ Usage: listen.py            run
 from __future__ import annotations
 
 import fcntl
+import functools
 import os
 import queue
 import signal
@@ -34,6 +39,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import speak_worker  # noqa: E402
 import voice_logic as vl  # noqa: E402
 
 RATE = 16000
@@ -71,12 +77,44 @@ def tell_claude(msg: str):
 
 # ------------------------------------------------------------------ components
 
-class Mic:
+class FrameQueue:
+    """30 ms int16 frames waiting for the listener, filled from an audio thread."""
+
+    def __init__(self):
+        self.q: queue.Queue = queue.Queue(maxsize=2000)
+
+    def _push(self, b: bytes):
+        try:
+            self.q.put_nowait(b)
+        except queue.Full:
+            pass
+
+    def _clear(self):
+        while not self.q.empty():
+            self.q.get_nowait()
+
+    def queued_seconds(self) -> float:
+        """How much captured audio is still waiting, i.e. how far the frame loop runs behind the mic."""
+        return self.q.qsize() * FRAME_MS / 1000
+
+    def frames(self, timeout=0.05):
+        try:
+            yield self.q.get(timeout=timeout)
+        except queue.Empty:
+            return
+        while True:
+            try:
+                yield self.q.get_nowait()
+            except queue.Empty:
+                return
+
+
+class Mic(FrameQueue):
     """sounddevice input stream delivering 30 ms int16 frames into a queue."""
 
     def __init__(self, device: str = ""):
         import sounddevice as sd
-        self.q: queue.Queue = queue.Queue(maxsize=2000)
+        super().__init__()
         self._sd = sd
         self.stream = None
         self.want_device = device
@@ -101,35 +139,157 @@ class Mic:
                 device=idx, callback=lambda data, frames, t, status: self._push(bytes(data)))
             self.stream.start()
 
-    def _push(self, b: bytes):
-        try:
-            self.q.put_nowait(b)
-        except queue.Full:
-            pass
-
     def close(self):
         if self.stream is not None:
             try:
                 self.stream.stop(); self.stream.close()
             finally:
                 self.stream = None
-                while not self.q.empty():
-                    self.q.get_nowait()
+                self._clear()
 
     @property
     def is_open(self):
         return self.stream is not None
 
-    def frames(self, timeout=0.05):
+
+VOICEIO_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voiceio", "voiceio.swift")
+
+
+class HelperFailed(Exception):
+    """voiceio could not be built or started."""
+
+
+class Voiceio(FrameQueue):
+    """The voiceio helper as the microphone. It plays the spoken replies too, so with voice
+    processing on (`voice_processing`) the mic doesn't hear them."""
+
+    want_device = ""         # voiceio records only the default input
+    ready_timeout = 10.0
+    restart_backoff = 1.0    # seconds before restarting a helper that died, doubling while it keeps dying
+
+    def __init__(self, d: str, start_process):
+        super().__init__()
+        self.d = d
+        self.socket_path = vl.voiceio_socket(d)
+        self.start_process = start_process
+        self.process = None
+        self.voice_processing = False
+        self.device_name = "default input via voiceio"
+        self._started_at = 0.0
+        self._restart_at = None
+        self._quick_exits = 0
+
+    @property
+    def is_open(self):
+        return self.process is not None
+
+    def open(self):
+        self.process = self.start_process(self.socket_path)
+        self._started_at = time.monotonic()
+        ready: queue.Queue = queue.Queue()
+        threading.Thread(target=self._read_log, args=(self.process, ready), daemon=True).start()
+
         try:
-            yield self.q.get(timeout=timeout)
+            line = ready.get(timeout=self.ready_timeout)
         except queue.Empty:
+            line = f"no READY within {self.ready_timeout:.0f}s"
+        if not line.startswith("READY"):
+            self.close()
+            raise HelperFailed(f"voiceio did not start: {line or 'it exited'}")
+
+        self._note_voice_processing(line)
+        threading.Thread(target=self._read_mic, args=(self.process,), daemon=True).start()
+
+    def close(self):
+        process, self.process, self._restart_at = self.process, None, None
+        if process is None:
             return
-        while True:
-            try:
-                yield self.q.get_nowait()
-            except queue.Empty:
-                return
+        try:
+            process.stdin.close()  # the helper exits when its stdin closes
+            process.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            process.kill()
+        self._clear()
+
+    def frames(self, timeout=0.05):
+        self._restart_if_exited()
+        return super().frames(timeout)
+
+    def _restart_if_exited(self):
+        code = self.process.poll()
+        if code is None:
+            return
+
+        now = time.monotonic()
+        if self._restart_at is None:
+            self._quick_exits = 0 if now - self._started_at > 60 else self._quick_exits + 1
+            delay = min(self.restart_backoff * 2 ** (self._quick_exits - 1), 60) if self._quick_exits else 0
+            self._restart_at = now + delay
+            log(self.d, f"voiceio exited with code {code}, restarting in {delay:.0f}s")
+
+        if now >= self._restart_at:
+            self.close()
+            self.open()
+
+    def _read_log(self, process, ready: queue.Queue):
+        """The first line is READY, later ones are the helper's own log, including RESTARTED after a device change."""
+        lines = (raw.decode(errors="replace").strip() for raw in process.stderr)
+        ready.put(next(lines, ""))
+        for line in lines:
+            if line.startswith("RESTARTED"):
+                self._note_voice_processing(line)
+            else:
+                log(self.d, f"voiceio: {line}")
+
+    def _note_voice_processing(self, line: str):
+        self.voice_processing = "vp=1" in line.split()
+        self.device_name = f"default input, voice processing {'on' if self.voice_processing else 'off'}"
+        log(self.d, f"voiceio {line}")
+
+    def _read_mic(self, process):
+        """Cut the helper's stream, which arrives in ~85 ms chunks, into 30 ms frames."""
+        pending = b""
+        while chunk := process.stdout.read1(65536):
+            pending += chunk
+            whole = len(pending) - len(pending) % FRAME_BYTES
+            for start in range(0, whole, FRAME_BYTES):
+                self._push(pending[start:start + FRAME_BYTES])
+            pending = pending[whole:]
+
+
+def choose_mic(d: str, cfg: dict):
+    """voiceio where it can run, so the mic doesn't hear the Mac's own replies, else the plain microphone."""
+    if sys.platform != "darwin":
+        return Mic(cfg.get("input_device", ""))
+    try:
+        binary = build_voiceio(d)
+    except (HelperFailed, OSError) as e:
+        log(d, f"using the plain microphone: {e}")
+        return Mic(cfg.get("input_device", ""))
+    return Voiceio(d, start_process=functools.partial(launch_voiceio, binary))
+
+
+def build_voiceio(d: str) -> str:
+    """The helper's path, compiled first if its Swift source is newer than the last build."""
+    binary = os.path.join(d, "bin", "voiceio")
+    if os.path.exists(binary) and os.path.getmtime(binary) >= os.path.getmtime(VOICEIO_SOURCE):
+        return binary
+
+    log(d, "building voiceio")
+    build_script = os.path.join(os.path.dirname(VOICEIO_SOURCE), "build.sh")
+    try:
+        result = subprocess.run(["sh", build_script, binary], capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise HelperFailed(f"could not build voiceio: {e}") from e
+    if result.returncode != 0:
+        why = (result.stderr.strip().splitlines() or [f"build.sh exited with {result.returncode}"])[-1]
+        raise HelperFailed(f"could not build voiceio: {why}")
+    return binary
+
+
+def launch_voiceio(binary: str, socket_path: str):
+    return subprocess.Popen([binary, "--socket", socket_path], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
 def rms(frame: bytes) -> float:
@@ -224,9 +384,10 @@ def play(cue: str | None, enabled: bool):
 # --------------------------------------------------------------------- listener
 
 class Listener:
-    def __init__(self, d: str, mic=None, vad=None, transcriber_factory=None, clock=time.time):
+    def __init__(self, d: str, mic=None, vad=None, transcriber_factory=None, clock=time.time, fallback_mic=Mic):
         self.d = d
         self.mic = mic
+        self.fallback_mic = fallback_mic
         self.vad = vad or Vad()
         self.make_transcriber = transcriber_factory or (lambda model: Transcriber(model, d))
         self.transcriber = None
@@ -275,19 +436,29 @@ class Listener:
         mark = (spoke.get("at"), spoke.get("until"))
         if mark == self._spoke_mark:
             return
-        if mark[0] != self._spoke_mark[0]:
+        # Without voice processing, what is half-heard as a reply starts is likely the last one's echo.
+        if mark[0] != self._spoke_mark[0] and not self.voice_processing:
             self.seg, self._short_segments = vl.Segmenter(), False  # match_segments_to_speech picks the size
         self._spoke_mark = mark
         self.gate.note_spoken(float(spoke.get("until") or 0))
 
     def stop_speaking(self):
         """Cut off the Mac's spoken reply."""
+        speak_worker.stop_playback(vl.voiceio_socket(self.d))
         info = vl.speaking_info(self.d)
         try:
             os.kill(int(info["pid"]), signal.SIGTERM)
         except (KeyError, ValueError, ProcessLookupError, PermissionError):
             pass
         vl.write_json(os.path.join(self.d, "speaking.json"), {**info, "until": 0})
+
+    @property
+    def voice_processing(self) -> bool:
+        return bool(getattr(self.mic, "voice_processing", False))
+
+    def reply_is_cancelled(self, spoke: dict) -> bool:
+        """The reply plays through voiceio with voice processing on, so the mic doesn't hear it."""
+        return self.voice_processing and spoke.get("via") == "voiceio"
 
     def want_mic(self) -> bool:
         if not vl.owner_alive(self.d, self.clock()):
@@ -313,17 +484,19 @@ class Listener:
 
     # -- audio -------------------------------------------------------------
     def handle_frame(self, frame: bytes):
-        now = self.clock()
+        # When this frame was recorded: frames queue up while an utterance is being transcribed.
+        now = self.clock() - self.mic.queued_seconds()
         self._check_silence(frame, now)
         self.match_segments_to_speech(now)
         utt = self.seg.feed(frame, self.vad(frame))
         if utt:
-            self.handle_utterance(utt)
+            self.handle_utterance(utt, ended_at=now, voiced=self.seg.voiced)
 
     def match_segments_to_speech(self, now: float):
         """While the Mac talks, its voice never pauses long enough to end an utterance, so an
         interrupt would be buried in it. Short pieces let "hold on" surface within a second or two."""
-        short = now < vl.speaking_until(self.d) + 0.5
+        spoke = vl.speaking_info(self.d)
+        short = now < float(spoke.get("until") or 0) + 0.5 and not self.reply_is_cancelled(spoke)
         # Audio already buffered when a reply starts is our own voice, but a person's words must not be cut.
         if short == self._short_segments or (self.seg.active and not short):
             return
@@ -343,7 +516,7 @@ class Listener:
                         "Settings › Privacy & Security › Microphone, then restart that app.")
 
     def save_debug(self, pcm: bytes, text: str, why: str):
-        """With debug on, keep the last 20 utterances so the person can hear what it heard."""
+        """Keep the last 25 utterances so the person can hear what it heard."""
         import wave
         dd = os.path.join(self.d, "debug")
         os.makedirs(dd, exist_ok=True)
@@ -353,47 +526,46 @@ class Listener:
         with open(base + ".txt", "w") as f:
             f.write(f"{why}: {text}\n")
         files = sorted(os.listdir(dd))
-        for old in files[:-40]:
+        for old in files[:-50]:
             try:
                 os.remove(os.path.join(dd, old))
             except OSError:
                 pass
 
-    def handle_utterance(self, pcm: bytes):
+    def handle_utterance(self, pcm: bytes, ended_at: float, voiced: list[bool] | None = None):
         if self.transcriber is None or self.transcriber.name != self.cfg["model"]:
             self.transcriber = self.make_transcriber(self.cfg["model"])
         t0 = time.monotonic()
         text, lp, ns, cr = (list(self.transcriber(pcm)) + [None] * 4)[:4]
         now = self.clock()
         spoke = vl.speaking_info(self.d)
-        speaking = now < float(spoke.get("until") or 0) + 0.5
-        if speaking:
-            reply = spoke.get("text", "")
-            text = vl.interrupt_in_speech(text, reply) or vl.strip_echo_prefix(text, reply)
-            if not text:
-                log(self.d, "heard an echo of our own reply, ignored")
-                return vl.Decision(why="echo")
-        # Only audio that began before the reply finished can be its echo, so a short answer that repeats the question's words still gets through.
-        elif (spoke.get("text") and now - len(pcm) / 2 / RATE < float(spoke.get("until") or spoke.get("at") or 0) + 1
-              and vl.is_echo(text, spoke["text"])):
+        secs = len(pcm) / 2 / RATE
+        # Judged by when the audio was heard, not when Whisper finished: that takes about a second.
+        speaking = float(spoke.get("at") or 0) <= ended_at < float(spoke.get("until") or 0) + 0.5
+        barge_in = speaking and self.reply_is_cancelled(spoke)
+        text = self.remove_reply_echo(text, spoke, speaking, barge_in, began_at=ended_at - secs)
+        if text is None:
             log(self.d, "heard an echo of our own reply, ignored")
             return vl.Decision(why="echo")
-        dec = self.gate.decide(text, now, lp, ns, cr, speaking=speaking)
-        secs = len(pcm) / 2 / RATE
+
+        level = vl.speech_level_dbfs(pcm, voiced)
+        dec = self.gate.decide(text, now, lp, ns, cr, speaking=speaking, barge_in=barge_in,
+                               reply=spoke.get("text", ""), level_dbfs=level)
+        verdict = f"{dec.why} ({dec.reason})" if dec.reason else dec.why
         # Speech that wasn't for Claude stays out of the log unless debug is on.
         shown = repr(text) if dec.deliver or self.cfg.get("debug") else f"<{len(text.split())} words>"
-        log(self.d, f"heard {shown} [{secs:.1f}s audio, {time.monotonic() - t0:.2f}s to transcribe, "
-                    f"logprob={lp}, no_speech={ns}, compression={cr}] -> {dec.why}")
-        if self.cfg.get("debug"):
+        log(self.d, f"heard {shown} [{secs:.1f}s audio, level={level:.1f} dBFS, {time.monotonic() - t0:.2f}s to "
+                    f"transcribe, logprob={lp}, no_speech={ns}, compression={cr}] -> {verdict}")
+        if self.cfg.get("debug") or barge_in:
             try:
-                self.save_debug(pcm, text, dec.why)
+                self.save_debug(pcm, text, f"{verdict}, level={level:.1f} dBFS, logprob={lp}, no_speech={ns}")
             except Exception:
                 pass
-        if dec.why not in ("noise", "ignored"):
+        if dec.why not in ("noise", "ignored", "probably echo"):
             self.last_heard, self.last_heard_at = text, now
         if dec.why == "stop" and self.cfg["mode"] == "session":
             self.set_session(False)
-        if dec.interrupt and speaking:
+        if speaking and (dec.interrupt or barge_in and dec.deliver):
             self.stop_speaking()
         if dec.deliver and dec.text:
             if vl.owner_alive(self.d, now):
@@ -405,13 +577,39 @@ class Listener:
         self.write_status(force=True)
         return dec
 
+    def remove_reply_echo(self, text: str, spoke: dict, speaking: bool, barge_in: bool, began_at: float) -> str | None:
+        """`text` without the Mac's own reply in it, or None if it was all echo."""
+        reply = spoke.get("text", "")
+        # Over a cancelled reply, only leftover echo that voice processing missed isn't the person.
+        echo_of_reply = vl.is_loud_echo if self.reply_is_cancelled(spoke) else vl.is_echo
+        if barge_in:
+            return None if echo_of_reply(text, reply) else text
+        if speaking:
+            return vl.interrupt_in_speech(text, reply) or vl.strip_echo_prefix(text, reply) or None
+        # Only audio that began before the reply finished can be its echo, so a short answer that repeats the question's words still gets through.
+        if reply and began_at < float(spoke.get("until") or spoke.get("at") or 0) + 1 and echo_of_reply(text, reply):
+            return None
+        return text
+
     # -- main loop -----------------------------------------------------------
     def step(self):
         self.refresh()
-        want = self.want_mic()
-        if hasattr(self.mic, "want_device") and self.mic.want_device != self.cfg.get("input_device", ""):
+        try:
+            self.open_or_close_mic()
+            self.read_mic()
+        except HelperFailed as e:
+            self.use_plain_mic(str(e))
+        self.write_status()
+
+    def open_or_close_mic(self):
+        device = self.cfg.get("input_device", "")
+        if isinstance(self.mic, Voiceio) and device:
+            self.use_plain_mic("voiceio records only the default input, and /listen mic chose another")
+        if hasattr(self.mic, "want_device") and self.mic.want_device != device:
             self.mic.close()
-            self.mic.want_device = self.cfg.get("input_device", "")
+            self.mic.want_device = device
+
+        want = self.want_mic()
         if want and not self.mic.is_open:
             self.mic.open()
             log(self.d, f"mic open: {getattr(self.mic, 'device_name', '') or 'default input'}")
@@ -419,13 +617,19 @@ class Listener:
             self.mic.close()
             self.seg = vl.Segmenter()
             log(self.d, "mic closed")
-        if self.mic.is_open:
-            for frame in self.mic.frames():
-                if len(frame) == FRAME_BYTES:
-                    self.handle_frame(frame)
-        else:
+
+    def read_mic(self):
+        if not self.mic.is_open:
             time.sleep(0.25)
-        self.write_status()
+            return
+        for frame in self.mic.frames():
+            if len(frame) == FRAME_BYTES:
+                self.handle_frame(frame)
+
+    def use_plain_mic(self, why: str):
+        log(self.d, f"using the plain microphone: {why}")
+        self.mic.close()
+        self.mic = self.fallback_mic(self.cfg.get("input_device", ""))
 
 
 def acquire_lock(d: str):
@@ -450,7 +654,7 @@ def main():
         lock = acquire_lock(d)
         if lock is None:
             time.sleep(5)
-    listener = Listener(d, mic=Mic(vl.load_config(d).get("input_device", "")))
+    listener = Listener(d, mic=choose_mic(d, vl.load_config(d)))
     if listener.cfg["double_tap"]:
         RightOptionPoller(listener.double_tap.set).start()
     log(d, f"listener started, mode={listener.cfg['mode']}")

@@ -398,13 +398,39 @@ def _play_reply(text: str, rate_wpm: int, d: str) -> str:
     path = os.path.join(d, "speaking.json")
     vl.write_json(path, {**vl.speaking_info(d), "pid": proc.pid})  # lets a spoken "stop" cut it off
 
+    at, sound_ends = _follow_worker_reports(proc, path, started_at)
     code = proc.wait()
     info = vl.speaking_info(d)
     # The listener's "stop" SIGTERMs the pid and zeroes until. uv reports a SIGTERM as 143.
     interrupted = code < 0 or code == 143 or info.get("until") == 0
-    if info.get("at") == started_at:
+    # `say` doesn't report when its sound ends, so its exit has to mark it.
+    if info.get("at") == at and sound_ends is None:
         vl.write_json(path, {**info, "until": time.time() + 0.8})
     return "interrupted" if interrupted else "finished"
+
+
+def _follow_worker_reports(proc, path: str, started_at: float) -> tuple[float, float | None]:
+    """Move `at` and `until` to when the worker says its sound starts and ends, which is after its model loads
+    and well before it exits. Reads until it closes its output. Returns `at` and the reported end, or None."""
+    at, sound_ends = started_at, None
+    for line in proc.stdout:
+        key, _, value = line.partition(" ")
+        try:
+            reported = float(value)
+        except ValueError:
+            continue
+
+        info = vl.read_json(path, {}) or {}
+        if info.get("at") != at or not info.get("until"):  # a newer reply, or the listener stopped this one
+            continue
+        # Only playback through voiceio reports its start, and that sound is cancelled from the mic.
+        if key == "at":
+            at = reported
+            vl.write_json(path, {**info, "at": at, "via": "voiceio"})
+        elif key == "until":
+            sound_ends = reported
+            vl.write_json(path, {**info, "until": sound_ends})
+    return at, sound_ends
 
 
 def _mute_while_speaking(text: str, rate_wpm: int, d: str) -> float:
@@ -434,11 +460,11 @@ def _start_speech(text: str, rate_wpm: int, d: str):
         # 210 wpm, speak()'s default, maps to Kokoro's natural pace.
         cmd = _worker_command() + ["--voice", name, "--speed", f"{rate_wpm / 210:.2f}", "--", text]
         try:
-            return _spawn(cmd, d)
+            return _spawn(cmd, d, read_output=True)
         except OSError:
             pass
 
-    return _spawn(["say", "-r", str(int(rate_wpm)), text], d)
+    return _spawn(["say", "-r", str(int(rate_wpm)), text], d, read_output=True)
 
 
 def _kokoro_ready(d: str) -> bool:
@@ -460,10 +486,11 @@ def _worker_command() -> list[str]:
     return ["uv", "run", "--quiet", "--script", os.path.join(os.path.dirname(__file__), "speak_worker.py")]
 
 
-def _spawn(cmd: list[str], d: str):
+def _spawn(cmd: list[str], d: str, read_output: bool = False):
     import subprocess
     with open(os.path.join(d, "speaker.log"), "a") as log:
-        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log)
+        return subprocess.Popen(cmd, stdout=subprocess.PIPE if read_output else subprocess.DEVNULL,
+                                stderr=log, text=True)
 
 
 threading.Thread(target=_play_queued_replies, daemon=True).start()

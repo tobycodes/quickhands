@@ -5,13 +5,16 @@ Files (all under ~/.quickhands/voice, or $QUICKHANDS_HOME/voice):
   config.json     what /listen sets: mode, wake words, model, session on/off
   status.json     what the listener is doing right now (read by the mod's status line)
   claude.json     whether Claude is mid-turn (written by the mod)
-  speaking.json   until when the Mac is speaking a reply (written by the speak tool)
+  speaking.json   when the Mac's spoken reply sounds, from `at` to `until` (written by the speak tool)
+  voiceio.sock    the listener's voiceio helper, which plays replies so the mic can cancel them
   inbox/*.json    heard and accepted utterances waiting for delivery
   claimed/*.json  utterances already handed to Claude
 """
 from __future__ import annotations
 
+import difflib
 import json
+import math
 import os
 import re
 import tempfile
@@ -26,6 +29,10 @@ def voice_dir() -> str:
     for sub in ("", "inbox", "claimed"):
         os.makedirs(os.path.join(d, sub), exist_ok=True)
     return d
+
+
+def voiceio_socket(d: str) -> str:
+    return os.path.join(d, "voiceio.sock")
 
 
 def read_json(path: str, default=None):
@@ -58,7 +65,7 @@ DEFAULT_CONFIG = {
     "double_tap": True,          # double-tap right Option: start/stop a session, or open the follow-up window
     "session": {"active": False, "changed_at": 0},
     "input_device": "",          # microphone name (part of it is enough); empty = macOS default input
-    "debug": False,              # keep the last 20 utterances as WAV files in voice/debug (local only)
+    "debug": False,              # keep the last 25 utterances as WAV files in voice/debug (local only)
     "auto_approve": False,       # set by /quickhands: quickhands' own tools run without prompts
     "owner_token": "",           # which Claude Code session owns voice (set by /quickhands in that session)
     "owner_session": "",         # that session's id, learned when it calls setup(claim=token)
@@ -171,14 +178,77 @@ def is_noise(text: str, avg_logprob: float | None = None, no_speech_prob: float 
     return False
 
 
+def sounds_like_a_person(avg_logprob: float | None, no_speech_prob: float | None) -> bool:
+    """Confident enough to be the person and not leftover echo misheard as other words.
+
+    Measured over voice processing: the person scores no_speech under 0.02, echo 0.15 or more.
+    """
+    if no_speech_prob is not None and no_speech_prob >= 0.1:
+        return False
+    return avg_logprob is None or avg_logprob > -0.45
+
+
+ECHO_SIMILARITY = 0.6     # 13:12:38's misheard echo scored 0.63, cut-ins like "wait a second" 0.54 at most
+ECHO_LEVEL_DBFS = -38.0   # residual echo over live replies reached -38 dBFS (2026-12-15 log)
+CUT_IN_MARGIN_DB = 8.0    # the person speaking at the Mac measured -21 dBFS, so -30 leaves room both ways
+
+
+def why_probably_echo(text: str, reply: str, level_dbfs: float | None, avg_logprob: float | None,
+                      no_speech_prob: float | None) -> str | None:
+    """Why speech heard over an echo-cancelled reply is likely its leftover echo, or None if it's the person."""
+    needed = ECHO_LEVEL_DBFS + CUT_IN_MARGIN_DB
+    if level_dbfs is not None:
+        # Loudness separates the two cleanly (person about -22 dBFS, echo about -38), the transcript doesn't.
+        return f"too quiet, {level_dbfs:.1f} dBFS under {needed:.1f}" if level_dbfs < needed else None
+
+    if not sounds_like_a_person(avg_logprob, no_speech_prob):
+        return f"unsure, logprob={avg_logprob}, no_speech={no_speech_prob}"
+
+    similarity = similarity_to_reply(text, reply)
+    if similarity >= ECHO_SIMILARITY:
+        return f"sounds like the reply, similarity {similarity:.2f}"
+    return None
+
+
+def similarity_to_reply(heard: str, reply: str) -> float:
+    """How closely `heard` spells out some stretch of `reply`, from 0 to 1, tolerant of misheard words.
+
+    Under three words it's 0: at that length "stop" already reads like "step".
+    """
+    heard_words, reply_words = _norm(heard).split(), _norm(reply).split()
+    if len(heard_words) < 3 or not reply_words:
+        return 0.0
+
+    heard_text, best = " ".join(heard_words), 0.0
+    for size in range(len(heard_words) - 2, len(heard_words) + 3):
+        for start in range(max(1, len(reply_words) - size + 1)):
+            stretch = " ".join(reply_words[start:start + size])
+            best = max(best, difflib.SequenceMatcher(None, heard_text, stretch).ratio())
+    return best
+
+
+def speech_level_dbfs(pcm: bytes, voiced: list[bool] | None = None, frame_bytes: int = 960) -> float:
+    """Loudness of int16 audio in dBFS, counting only the 30 ms frames flagged as `voiced` (all if None)."""
+    import numpy as np
+
+    samples = np.frombuffer(pcm[:len(pcm) - len(pcm) % frame_bytes], dtype=np.int16) / 32768.0
+    frames = samples.reshape(-1, frame_bytes // 2)
+    if voiced is not None:
+        mask = np.array((list(voiced) + [False] * len(frames))[:len(frames)], dtype=bool)
+        frames = frames[mask] if mask.any() else frames
+    power = float((frames ** 2).mean()) if frames.size else 0.0
+    return 10 * math.log10(power + 1e-14)
+
+
 # --------------------------------------------------------------------- the gate
 
 @dataclass
 class Decision:
     deliver: bool = False
     text: str = ""
-    why: str = ""                # wake | follow-up | session | ignored | noise | stop | wake-only
+    why: str = ""                # wake | follow-up | session | ignored | noise | probably echo | stop | wake-only
     sound: str | None = None     # which cue to play: "listening", "sent", "stopped"
+    reason: str = ""             # why it's probably echo, with the scores that said so
     interrupt: bool = False      # cut Claude off: stop its turn or its spoken reply
 
 
@@ -235,11 +305,18 @@ class Gate:
         return None
 
     def decide(self, text: str, now: float, avg_logprob=None, no_speech_prob=None,
-               compression_ratio=None, speaking: bool = False) -> Decision:
+               compression_ratio=None, speaking: bool = False, barge_in: bool = False,
+               reply: str = "", level_dbfs: float | None = None) -> Decision:
+        """barge_in: the mic can't hear the Mac's reply, so speech during it is the person cutting in.
+
+        reply and level_dbfs: the reply playing and the speech's loudness, to tell leftover echo from the person.
+        """
         if self.mode == "off":
             return Decision(why="ignored")
         if is_noise(text, avg_logprob, no_speech_prob, compression_ratio):
             return Decision(why="noise")
+        if barge_in and (reason := why_probably_echo(text, reply, level_dbfs, avg_logprob, no_speech_prob)):
+            return Decision(why="probably echo", reason=reason)
         addressed, rest = self.matcher.match(text)
 
         if STOP_RE.match(text.strip()) and (addressed or self.session_active or self.conversation_open(now)):
@@ -253,9 +330,15 @@ class Gate:
             if not self.claude_busy and not after:  # a bare "hold on" only silences the reply
                 return Decision(why="interrupt", interrupt=True)
             return Decision(True, text.strip(), "interrupt", "sent", interrupt=True)
-        if speaking:  # while the Mac talks, only an interrupt gets through
+        if speaking and not barge_in:  # the mic hears the Mac too, so only an interrupt gets through
             return Decision(why="ignored")
 
+        decision = self._decide_by_mode(text, now, addressed, rest)
+        if barge_in and decision.deliver:
+            decision.interrupt = self.claude_busy
+        return decision
+
+    def _decide_by_mode(self, text: str, now: float, addressed: bool, rest: str) -> Decision:
         if self.mode == "session":
             if not self.session_active:
                 return Decision(why="ignored")
@@ -278,17 +361,20 @@ class Gate:
 
 @dataclass
 class Segmenter:
-    """Cuts a stream of 30 ms frames into utterances using per-frame speech flags."""
+    """Cuts a stream of 30 ms frames into utterances using per-frame speech flags.
+
+    Anything long enough to start an utterance is kept: a spoken "yes" is only about 270 ms of speech.
+    """
     start_frames: int = 6        # this many speech frames in the last `window` start an utterance
     window: int = 10
     end_silence: int = 25        # ~750 ms of silence ends it
     max_frames: int = 600        # ~18 s hard cap
-    min_speech: int = 15         # ignore blips shorter than ~450 ms of speech
+    voiced: list = field(default_factory=list)   # per-frame speech flags of the utterance last returned
     _ring: list = field(default_factory=list)
     _buf: list = field(default_factory=list)
+    _flags: list = field(default_factory=list)
     _in: bool = False
     _silence: int = 0
-    _speech: int = 0
 
     def feed(self, frame: bytes, is_speech: bool) -> bytes | None:
         if not self._in:
@@ -298,20 +384,17 @@ class Segmenter:
             if sum(s for _, s in self._ring) >= self.start_frames:
                 self._in = True
                 self._buf = [f for f, _ in self._ring]
-                self._speech = sum(s for _, s in self._ring)
+                self._flags = [s for _, s in self._ring]
                 self._silence = 0
                 self._ring = []
             return None
         self._buf.append(frame)
-        if is_speech:
-            self._speech += 1
-            self._silence = 0
-        else:
-            self._silence += 1
+        self._flags.append(is_speech)
+        self._silence = 0 if is_speech else self._silence + 1
         if self._silence >= self.end_silence or len(self._buf) >= self.max_frames:
-            out, ok = b"".join(self._buf), self._speech >= self.min_speech
-            self._in, self._buf, self._speech, self._silence = False, [], 0, 0
-            return out if ok else None
+            out, self.voiced = b"".join(self._buf), self._flags
+            self._in, self._buf, self._flags, self._silence = False, [], [], 0
+            return out
         return None
 
     @property
@@ -521,6 +604,12 @@ def interrupt_in_speech(heard: str, spoken: str) -> str | None:
         if f" {' '.join(_words(m.group()))} " not in said:
             return heard[m.start():].strip()
     return None
+
+
+def is_loud_echo(heard: str, spoken: str) -> bool:
+    """Leftover echo that voice processing let through: at least three words, nearly all from the reply."""
+    h, said = _words(heard), set(_words(spoken))
+    return len(h) >= 3 and sum(w in said for w in h) >= 0.8 * len(h)
 
 
 def is_echo(heard: str, spoken: str) -> bool:

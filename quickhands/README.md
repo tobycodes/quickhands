@@ -44,6 +44,7 @@ No app can switch these on by itself. That's macOS protecting you. If a prompt d
 - **Voice belongs to one session**: the one where you last ran `/quickhands`. Only that session hears you, talks back and skips approval prompts. Your other Claude Code sessions stay normal, and their status line says voice is elsewhere. Run `/quickhands` in another session to move voice there. When that session closes, the mic turns off within a few seconds.
 - **Interrupt any time.** Start with “stop”, “pause”, “wait”, “hold on”, “hang on”, “cancel” or “never mind” while Claude is talking or working, and it stops right away. Whatever you say next becomes its new instruction: “stop, open Mail instead”. While Claude is working the word only counts at the start, so “don't stop the server” is an ordinary request. While the Mac is speaking, the word counts anywhere you say it, unless the reply itself says it.
 - After Claude answers out loud, you can reply without the wake word for 20 s.
+- **Talk over the Mac.** On a Mac's own speakers and mic, the listener plays Claude's replies through a small helper (`voiceio`, compiled with `swiftc` the first time) that uses macOS voice processing, the echo cancellation FaceTime uses. The mic then doesn't hear the reply, so anything you say while the Mac talks stops the reply and goes to Claude. With Bluetooth headphones, without `swiftc`, or with `/listen mic` set to another input, it plays replies itself, and only the interrupt words get through while the Mac talks. `listener.log` says which one is in use (`voiceio READY vp=1` means echo cancellation is on).
 - “Stop listening” ends a session or the follow-up window.
 - In wake mode, double-tapping right ⌥ opens the follow-up window without saying the wake word.
 - `/listen words claude,jarvis` changes the wake word. `/listen model base.en` trades accuracy for speed (`tiny.en`, `base.en`, `small.en`, `medium.en`, `large-v3-turbo`).
@@ -113,6 +114,7 @@ claude plugin validate ./quickhands
 | `server/mac.py` | macOS screen capture, input events, Accessibility tree |
 | `server/listen.py` | Voice listener (runs as a monitor): mic, VAD, Whisper, wake word |
 | `server/speak_worker.py` | Speaks one reply with Kokoro, sentence by sentence |
+| `server/voiceio/` | Swift helper the listener runs: mic and reply playback through macOS voice processing. `check.py` measures how much echo is left |
 | `server/voice_logic.py` | Wake words, follow-up and session rules, segmenter, inbox (pure, tested) |
 | `server/permissions.py` | Checks and requests macOS permissions |
 | `server/watch.py` | Screen watcher (runs as a monitor) |

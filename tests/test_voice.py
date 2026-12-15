@@ -10,8 +10,11 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "quickhands")
 sys.path.insert(0, os.path.join(ROOT, "server"))
 
 import voice_logic as vl  # noqa: E402
+from fake_voiceio import FakeVoiceio, short_vdir  # noqa: E402,F401
 
 FRAME = b"\x01\x00" * 480  # 30 ms of non-silent int16 audio
+LOUD_FRAME = (3000).to_bytes(2, "little", signed=True) * 480    # -20.8 dBFS, a person talking
+QUIET_FRAME = (200).to_bytes(2, "little", signed=True) * 480    # -44.3 dBFS, residual echo
 
 
 @pytest.fixture()
@@ -140,6 +143,12 @@ def test_segmenter_hard_cap():
     assert len(outs) >= 3
 
 
+def test_segmenter_keeps_a_one_word_answer():
+    s = vl.Segmenter()
+    yes = [False] * 20 + [True] * 9 + [False] * 30     # a spoken "yes": about 270 ms the VAD calls speech
+    assert [r for r in (s.feed(FRAME, sp) for sp in yes) if r]
+
+
 def test_double_tap():
     dt = vl.DoubleTap()
     seq = [(0.00, True), (0.08, False), (0.20, True), (0.28, False)]
@@ -209,6 +218,7 @@ class FakeMic:
         self.is_open = False
         self.pending = []
         self.opened = 0
+        self.backlog = 0.0
 
     def open(self):
         self.is_open = True
@@ -221,18 +231,22 @@ class FakeMic:
         out, self.pending = self.pending, []
         return out
 
+    def queued_seconds(self):
+        return self.backlog
+
 
 class ScriptedTranscriber:
-    def __init__(self, lines):
+    def __init__(self, lines, scores=(-0.2, 0.05)):
         self.name = "small.en"
         self.lines = list(lines)
+        self.scores = scores
 
     def __call__(self, pcm):
-        return self.lines.pop(0), -0.2, 0.05
+        return self.lines.pop(0), *self.scores
 
 
-def speech(n=40):
-    return [FRAME] * n + [b"\x00\x00" * 480] * 30
+def speech(n=40, frame=FRAME):
+    return [frame] * n + [b"\x00\x00" * 480] * 30
 
 
 def test_mic_stays_closed_until_quickhands(vdir, monkeypatch):
@@ -754,3 +768,453 @@ def test_pause_interrupts_while_busy():
 ])
 def test_interrupt_in_speech(heard, reply, left):
     assert vl.interrupt_in_speech(heard, reply) == left
+
+
+SILENCE = b"\x00\x00" * 480
+QUESTION = "Want me to commit and push them?"
+
+
+def listener_after_reply(vdir, monkeypatch, heard, sound_ended, start, mic=None, via=None):
+    """A listener whose clock starts at `start`, after a reply whose sound ended at `sound_ended`."""
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": sound_ended, "text": QUESTION, "at": sound_ended - 6, **({"via": via} if via else {})})
+    make_owner(vdir, sound_ended + 3600)
+    clock = [start]
+
+    def transcribe(pcm):  # Whisper takes about a second
+        clock[0] += 0.9
+        return heard, -0.2, 0.05
+    transcribe.name = "small.en"
+
+    mic = mic or FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: transcribe,
+                        clock=lambda: clock[0])
+    L.step()
+    return L, mic, clock
+
+
+def feed(L, clock, frames):
+    for frame in frames:
+        clock[0] += 0.03
+        L.handle_frame(frame)
+
+
+def test_listener_hears_a_quick_yes_right_after_the_reply(vdir, monkeypatch):
+    sound_ended = time.time()
+    L, mic, clock = listener_after_reply(vdir, monkeypatch, "Yes.", sound_ended, start=sound_ended)
+    feed(L, clock, [SILENCE] * 10 + [FRAME] * 9 + [SILENCE] * 30)
+    assert [(i["text"], i["via"]) for i in vl.claim_all(vdir)] == [("Yes.", "follow-up")]
+
+
+def test_listener_ignores_the_misheard_end_of_the_reply_even_when_it_runs_late(vdir, monkeypatch):
+    sound_ended = time.time()
+    L, mic, clock = listener_after_reply(vdir, monkeypatch, "Bush Tim.", sound_ended, start=sound_ended - 1)
+    feed(L, clock, [FRAME] * 30 + [SILENCE] * 7)
+    clock[0] += 0.6
+    mic.backlog = 0.6                       # the previous transcription held up the frame loop
+    feed(L, clock, [SILENCE] * 30)
+    assert vl.claim_all(vdir) == []
+
+
+# ------------------------------------------------------------ echo cancellation
+
+def voiceio_mic(vdir, **fake_options):
+    """A Voiceio mic whose helper processes are FakeVoiceio, listed in start order."""
+    import listen
+    fakes = []
+
+    def start(socket_path):
+        fakes.append(FakeVoiceio(socket_path, **fake_options))
+        return fakes[-1]
+    return listen.Voiceio(vdir, start_process=start), fakes
+
+
+def frames_from(mic, count, timeout=3):
+    frames, deadline = [], time.time() + timeout
+    while len(frames) < count and time.time() < deadline:
+        frames += list(mic.frames())
+    return frames
+
+
+def listener_log(vdir):
+    return open(os.path.join(vdir, "listener.log")).read()
+
+
+def test_voiceio_mic_cuts_its_stream_into_30_ms_frames(short_vdir):
+    mic, fakes = voiceio_mic(short_vdir)
+    mic.open()
+    fakes[0].feed(b"\x01\x00" * 1360)          # the helper writes ~85 ms at a time
+    fakes[0].feed(b"\x01\x00" * 1360)
+    frames = frames_from(mic, 5)
+    assert len(frames) == 5 and all(len(f) == 960 for f in frames)
+
+    mic.close()
+    assert fakes[0].returncode == 0 and not mic.is_open     # closing its stdin ends the helper
+
+
+@pytest.mark.parametrize("ready, on", [("READY vp=1", True), ("READY vp=0 reason=bluetooth", False)])
+def test_voiceio_mic_logs_whether_voice_processing_is_on(short_vdir, ready, on):
+    mic, _ = voiceio_mic(short_vdir, ready=ready)
+    mic.open()
+    assert mic.voice_processing is on
+    assert ready in listener_log(short_vdir)
+    mic.close()
+
+
+def test_voiceio_mic_restarts_a_helper_that_died(short_vdir):
+    mic, fakes = voiceio_mic(short_vdir)
+    mic.restart_backoff = 0
+    mic.open()
+    fakes[0].die(1)
+
+    deadline = time.time() + 3
+    while len(fakes) < 2 and time.time() < deadline:
+        list(mic.frames())
+    assert len(fakes) == 2 and mic.is_open
+    assert "voiceio exited with code 1" in listener_log(short_vdir)
+    mic.close()
+
+
+def test_voiceio_mic_gives_up_on_a_helper_that_never_gets_ready(short_vdir):
+    import listen
+    mic, fakes = voiceio_mic(short_vdir, ready="")
+    mic.ready_timeout = 0.1
+    with pytest.raises(listen.HelperFailed):
+        mic.open()
+    assert fakes[0].returncode is not None and not mic.is_open
+
+
+def test_listener_falls_back_to_the_plain_mic_when_voiceio_fails(short_vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    make_owner(short_vdir, time.time() + 3600)
+    mic, _ = voiceio_mic(short_vdir, ready="")
+    mic.ready_timeout = 0.1
+    plain = FakeMic()
+    L = listen.Listener(short_vdir, mic=mic, fallback_mic=lambda device: plain, vad=lambda f: any(f),
+                        transcriber_factory=lambda m: None)
+    L.step(); L.step()
+    assert L.mic is plain and plain.is_open
+    assert "using the plain microphone" in listener_log(short_vdir)
+
+
+def test_choosing_another_input_leaves_voiceio_for_the_plain_mic(short_vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    make_owner(short_vdir, time.time() + 3600)
+    vl.write_json(os.path.join(short_vdir, "config.json"),
+                  {**vl.read_json(os.path.join(short_vdir, "config.json")), "input_device": "USB"})
+    mic, fakes = voiceio_mic(short_vdir)
+    chosen = []
+    L = listen.Listener(short_vdir, mic=mic, fallback_mic=lambda device: chosen.append(device) or FakeMic(),
+                        vad=lambda f: any(f), transcriber_factory=lambda m: None)
+    L.step()
+    assert chosen == ["USB"] and L.mic.is_open and fakes == []
+
+
+def test_voiceio_is_built_once_and_rebuilt_when_its_source_changes(tmp_path, monkeypatch):
+    import listen
+    source = tmp_path / "voiceio.swift"
+    source.write_text("// swift")
+    monkeypatch.setattr(listen, "VOICEIO_SOURCE", str(source))
+    builds = []
+
+    def build(cmd, **kw):
+        builds.append(cmd)
+        os.makedirs(os.path.dirname(cmd[-1]), exist_ok=True)
+        open(cmd[-1], "w").close()
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(listen.subprocess, "run", build)
+
+    binary = listen.build_voiceio(str(tmp_path))
+    listen.build_voiceio(str(tmp_path))
+    assert binary == str(tmp_path / "bin" / "voiceio") and len(builds) == 1
+
+    later = time.time() + 10
+    os.utime(source, (later, later))
+    listen.build_voiceio(str(tmp_path))
+    assert len(builds) == 2
+
+
+def test_listener_uses_the_plain_mic_when_voiceio_cannot_be_built(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(listen.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 1, "", "build.sh: swiftc not found, install the Xcode command line tools\n"))
+    mic = listen.choose_mic(vdir, vl.load_config(vdir))
+    assert isinstance(mic, listen.Mic)
+    assert "swiftc not found" in listener_log(vdir)
+
+
+class EchoCancellingMic(FakeMic):
+    voice_processing = True
+
+
+def listener_during_reply(vdir, monkeypatch, heard, reply, via="voiceio", mic=None, busy=False, scores=(-0.2, 0.05),
+                          frame=LOUD_FRAME):
+    """A listener that hears `heard` while the Mac speaks `reply`, played through voiceio unless `via` is None."""
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    say = subprocess.Popen(["sleep", "30"])
+    vl.write_json(os.path.join(vdir, "speaking.json"), {
+        "until": time.time() + 60, "text": reply, "at": time.time(), "pid": say.pid, **({"via": via} if via else {})})
+    vl.write_json(os.path.join(vdir, "claude.json"), {"busy": busy})
+    make_owner(vdir, time.time() + 3600)
+    mic = mic or EchoCancellingMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: ScriptedTranscriber(heard, scores))
+    mic.pending = speech(frame=frame); L.step()
+    return L, say
+
+
+BOOKING = "I'll book it for Wednesday at noon."
+
+
+def test_speech_over_an_echo_cancelled_reply_cuts_in_as_a_follow_up(vdir, monkeypatch):
+    L, say = listener_during_reply(vdir, monkeypatch, ["actually make it Thursday"], BOOKING)
+    items = vl.claim_all(vdir)
+    assert [(i["text"], i["via"], i.get("interrupt")) for i in items] == [("actually make it Thursday", "follow-up", None)]
+    assert vl.speaking_until(vdir) == 0
+    assert say.wait(timeout=2) is not None
+
+
+def test_cutting_in_while_claude_works_interrupts_it(vdir, monkeypatch):
+    L, say = listener_during_reply(vdir, monkeypatch, ["actually make it Thursday"], BOOKING, busy=True)
+    assert [(i["text"], i.get("interrupt")) for i in vl.claim_all(vdir)] == [("actually make it Thursday", True)]
+    assert say.wait(timeout=2) is not None
+
+
+def test_leftover_echo_of_an_echo_cancelled_reply_is_ignored(vdir, monkeypatch):
+    L, say = listener_during_reply(vdir, monkeypatch, ["book it for Wednesday"], BOOKING)
+    assert vl.claim_all(vdir) == [] and vl.speaking_until(vdir) > time.time()
+    say.kill()
+
+
+@pytest.mark.parametrize("vp, via", [(True, None), (False, "voiceio")])
+def test_without_echo_cancellation_speech_over_a_reply_is_still_dropped(vdir, monkeypatch, vp, via):
+    mic = EchoCancellingMic() if vp else FakeMic()
+    L, say = listener_during_reply(vdir, monkeypatch, ["actually make it Thursday"], BOOKING, via=via, mic=mic)
+    assert vl.claim_all(vdir) == [] and vl.speaking_until(vdir) > time.time()
+    say.kill()
+
+
+@pytest.mark.parametrize("heard, echo", [
+    ("book it for Wednesday", True),
+    ("for Wednesday at noon please", True),       # four of five words are the reply's
+    ("at noon", False),                           # too short to tell
+    ("no make it Thursday at noon", False),
+])
+def test_is_loud_echo(heard, echo):
+    assert vl.is_loud_echo(heard, BOOKING) is echo
+
+
+def test_gate_lets_a_cut_in_through_while_speaking():
+    g = vl.Gate(mode="wake")
+    g.note_spoken(100)
+    d = g.decide("actually make it Thursday", 50, speaking=True, barge_in=True)
+    assert d.deliver and d.why == "follow-up" and not d.interrupt
+    g.set_claude(True, 50)
+    assert g.decide("and add Dana", 51, speaking=True, barge_in=True).interrupt
+    assert g.decide("Thank you.", 52, speaking=True, barge_in=True).why == "noise"
+
+
+# Echo misheard as other words, scored as it was live: (avg_logprob, no_speech_prob).
+MISHEARD_ECHO = (-0.563, 0.287)
+
+
+def test_unsure_speech_over_an_echo_cancelled_reply_is_dropped_as_echo(vdir, monkeypatch):
+    L, say = listener_during_reply(vdir, monkeypatch, ["That was fun."], BOOKING, scores=MISHEARD_ECHO, frame=QUIET_FRAME)
+    assert vl.claim_all(vdir) == [] and vl.speaking_until(vdir) > time.time()
+    assert "no_speech=0.287" in listener_log(vdir) and "-> probably echo" in listener_log(vdir)
+    say.kill()
+
+
+@pytest.mark.parametrize("logprob, no_speech, cuts_in", [
+    (-0.29, 0.0035, True),      # the person: "Yes, great."
+    (-0.077, 0.0052, True),
+    (-0.563, 0.287, False),     # echo misheard as "That was fun."
+    (-0.24, 0.159, False),      # the most confident echo measured
+    (-0.6, 0.01, False),
+])
+def test_a_cut_in_must_sound_like_a_confident_person(logprob, no_speech, cuts_in):
+    g = vl.Gate(mode="wake")
+    g.note_spoken(100)
+    d = g.decide("that was fun", 50, logprob, no_speech, speaking=True, barge_in=True)
+    assert d.deliver is cuts_in and d.why == ("follow-up" if cuts_in else "probably echo")
+    hold_on = vl.Gate(mode="wake").decide("hold on", 50, logprob, no_speech, speaking=True, barge_in=True)
+    assert hold_on.interrupt is cuts_in
+
+
+def test_unsure_speech_is_judged_as_before_when_the_mac_is_quiet():
+    g = vl.Gate(mode="wake")
+    g.note_spoken(100)
+    assert g.decide("that was fun", 101, *MISHEARD_ECHO).why == "follow-up"
+    assert vl.Gate(mode="wake").decide("hold on", 0, *MISHEARD_ECHO, speaking=True).interrupt
+
+
+def test_an_echo_cancelled_reply_keeps_whole_utterances(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    make_owner(vdir, time.time() + 3600)
+    mic = EchoCancellingMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: None)
+    L.step()
+    for _ in range(20):
+        L.handle_frame(FRAME)                # the person is mid-sentence when a reply starts
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"until": time.time() + 60, "text": BOOKING, "at": time.time(), "via": "voiceio"})
+    mic.pending = [FRAME]; L.step()
+    assert L.seg.active and L.seg.max_frames == 600
+
+
+def test_an_answer_that_repeats_the_question_right_after_an_echo_cancelled_reply(vdir, monkeypatch):
+    sound_ended = time.time()
+    L, mic, clock = listener_after_reply(vdir, monkeypatch, "yes, push them", sound_ended, start=sound_ended,
+                                         mic=EchoCancellingMic(), via="voiceio")
+    feed(L, clock, [FRAME] * 9 + [SILENCE] * 30)
+    assert [i["text"] for i in vl.claim_all(vdir)] == ["yes, push them"]
+
+
+def test_speech_before_the_reply_starts_sounding_is_heard(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    vl.write_json(os.path.join(vdir, "speaking.json"),     # the voice model is still loading
+                  {"until": time.time() + 20, "text": BOOKING, "at": time.time() + 5})
+    make_owner(vdir, time.time() + 3600)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f),
+                        transcriber_factory=lambda m: ScriptedTranscriber(["open Safari"]))
+    mic.pending = speech(); L.step()
+    assert [i["text"] for i in vl.claim_all(vdir)] == ["open Safari"]
+
+
+def test_stopping_a_reply_tells_voiceio_to_go_quiet(short_vdir, monkeypatch):
+    import listen
+    helper = FakeVoiceio(vl.voiceio_socket(short_vdir), hold=True)
+    L = listen.Listener(short_vdir, mic=FakeMic(), vad=lambda f: any(f), transcriber_factory=lambda m: None)
+    L.stop_speaking()
+    deadline = time.time() + 3
+    while "STOP" not in helper.commands and time.time() < deadline:
+        time.sleep(0.01)
+    assert "STOP" in helper.commands
+    helper.die(0)
+
+
+# The reply playing at 13:12:38 when residual echo came through as confident speech.
+DIFFUSION = ("Diffusion policies start from random noise, and step by step they clean it up into a smooth path for the "
+             "robot arm, a bit like a sculptor removing stone until the shape appears, and because they can represent "
+             "several good ways to do a task, they don't average them into one bad one.")
+SCULPTOR_ECHO = "a bit like a sculpture, but with these domes and how they disappear."
+SCULPTOR_SCORES = (-0.423, 0.073)
+HIKERS = ("The weather in the mountains changed quickly this afternoon, so the hikers packed their tents and "
+          "followed the river trail back down to the valley.")
+
+
+@pytest.mark.parametrize("heard, reply, echo", [
+    (SCULPTOR_ECHO, DIFFUSION, True),
+    ("all the river drear walking down to the back.", HIKERS, True),   # voiceio check.py, fresh echo canceller
+    ("they clean it up into a smooth bath", DIFFUSION, True),
+    ("stop", DIFFUSION, False),
+    ("wait a second", DIFFUSION, False),
+    ("what's the weather today", DIFFUSION, False),
+    ("that was not me I did not say that", DIFFUSION, False),
+    ("actually make it Thursday", BOOKING, False),
+])
+def test_misheard_echo_still_reads_like_the_reply(heard, reply, echo):
+    assert (vl.similarity_to_reply(heard, reply) >= vl.ECHO_SIMILARITY) is echo
+
+
+def test_similarity_ignores_case_and_punctuation():
+    assert vl.similarity_to_reply("A BIT, like a sculptor... removing stone!", DIFFUSION) == 1.0
+    assert vl.similarity_to_reply("anything at all", "") == 0.0
+
+
+def test_a_misheard_echo_of_the_reply_is_dropped_while_it_plays():
+    g = vl.Gate(mode="wake")
+    g.note_spoken(100)
+    d = g.decide(SCULPTOR_ECHO, 50, *SCULPTOR_SCORES, speaking=True, barge_in=True, reply=DIFFUSION)
+    assert d.why == "probably echo" and not d.deliver and "similarity 0.6" in d.reason
+    assert g.decide("what's the weather today", 51, -0.2, 0.01, speaking=True, barge_in=True, reply=DIFFUSION).deliver
+
+
+def test_the_same_words_after_the_reply_are_heard():
+    g = vl.Gate(mode="wake")
+    g.note_spoken(100)
+    assert g.decide(SCULPTOR_ECHO, 101, *SCULPTOR_SCORES, reply=DIFFUSION).deliver
+
+
+def test_speech_level_counts_only_voiced_frames():
+    pcm = LOUD_FRAME * 3 + SILENCE * 7
+    assert vl.speech_level_dbfs(pcm, [True] * 3 + [False] * 7) == pytest.approx(-20.77, abs=0.01)
+    assert vl.speech_level_dbfs(QUIET_FRAME) == pytest.approx(-44.29, abs=0.01)
+    assert vl.speech_level_dbfs(SILENCE, [True]) < -100
+
+
+@pytest.mark.parametrize("level, cuts_in", [(-20.9, True), (-29.9, True), (-30.1, False), (-38.1, False), (None, True)])
+def test_a_cut_in_must_be_louder_than_the_leftover_echo(level, cuts_in):
+    g = vl.Gate(mode="wake")
+    g.note_spoken(100)
+    d = g.decide("actually make it Thursday", 50, -0.2, 0.01, speaking=True, barge_in=True, level_dbfs=level)
+    assert d.deliver is cuts_in
+    if not cuts_in:
+        assert d.why == "probably echo" and "too quiet" in d.reason
+
+
+def test_quiet_speech_is_judged_as_before_when_the_mac_is_quiet():
+    g = vl.Gate(mode="wake")
+    g.note_spoken(100)
+    assert g.decide("actually make it Thursday", 101, -0.2, 0.01, level_dbfs=-60).deliver
+
+
+def test_listener_drops_a_misheard_echo_of_the_playing_reply(vdir, monkeypatch):
+    L, say = listener_during_reply(vdir, monkeypatch, [SCULPTOR_ECHO], DIFFUSION, scores=SCULPTOR_SCORES, frame=QUIET_FRAME)
+    assert vl.claim_all(vdir) == [] and vl.speaking_until(vdir) > time.time()
+    assert "-> probably echo (too quiet" in listener_log(vdir)
+    say.kill()
+
+
+def test_listener_drops_a_cut_in_no_louder_than_the_leftover_echo(vdir, monkeypatch):
+    L, say = listener_during_reply(vdir, monkeypatch, ["actually make it Thursday"], BOOKING, frame=QUIET_FRAME)
+    assert vl.claim_all(vdir) == [] and vl.speaking_until(vdir) > time.time()
+    assert "level=-44.3 dBFS" in listener_log(vdir) and "-> probably echo (too quiet" in listener_log(vdir)
+    say.kill()
+
+
+def test_listener_logs_the_speech_level_of_everything_it_hears(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    make_owner(vdir, time.time() + 3600)
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: ScriptedTranscriber(["hmm what"]))
+    mic.pending = speech(frame=QUIET_FRAME); L.step()
+    assert "level=-44.3 dBFS" in listener_log(vdir)
+
+
+def test_listener_keeps_the_audio_of_speech_heard_over_a_reply(vdir, monkeypatch):
+    debug = os.path.join(vdir, "debug")
+    os.makedirs(debug)
+    for i in range(60):
+        open(os.path.join(debug, f"000000-{i:03d}.wav"), "w").close()
+    L, say = listener_during_reply(vdir, monkeypatch, [SCULPTOR_ECHO], DIFFUSION, scores=SCULPTOR_SCORES, frame=QUIET_FRAME)
+    files = sorted(os.listdir(debug))
+    assert len(files) == 50 and files[-2].endswith(".txt") and files[-1].endswith(".wav")
+    assert "probably echo" in open(os.path.join(debug, files[-2])).read()
+    say.kill()
+
+
+GRIPPER_REPLY = ("Now, while I'm still talking, just say: what's the weather today. Go ahead any time now, "
+                 "I'll keep talking about robots until you do. A robot gripper has to squeeze hard enough to hold "
+                 "an object, but gently enough not to crush it, and it uses force sensors in its fingers to find that balance.")
+
+
+@pytest.mark.parametrize("text, logprob, no_speech, level", [
+    ("I can't, I can't cut you off, right?", -0.43, 0.011, -21.6),
+    ("You see, I can't cut you off.", -0.23, 0.006, -22.1),
+    ("I can't cut you off bro.", -0.455, 0.005, -23.6),
+])
+def test_a_loud_cut_in_gets_through_whatever_the_transcriber_made_of_it(text, logprob, no_speech, level):
+    g = vl.Gate(mode="wake")
+    g.note_spoken(100)
+    d = g.decide(text, 50, logprob, no_speech, speaking=True, barge_in=True, reply=GRIPPER_REPLY, level_dbfs=level)
+    assert d.deliver

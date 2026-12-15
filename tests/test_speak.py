@@ -12,17 +12,24 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "quickhand
 sys.path.insert(0, os.path.join(ROOT, "server"))
 
 import speak_worker  # noqa: E402
+import voice_logic as vl  # noqa: E402
+from fake_voiceio import FakeVoiceio, short_vdir  # noqa: E402,F401
 
 
 class FakeProc:
     """Exits at once, or, when held, only once the test calls finish()."""
 
-    def __init__(self, args, pid, held=False):
+    def __init__(self, args, pid, held=False, output=()):
         self.args, self.pid, self.returncode = args, pid, None
         self.exited = threading.Event()
         self.terminated = False
+        self.stdout = self._print_then_exit(list(output))
         if not held:
             self.finish(0)
+
+    def _print_then_exit(self, lines):
+        yield from lines
+        self.exited.wait(3)
 
     def finish(self, code):
         self.returncode = code
@@ -57,13 +64,13 @@ def env(tmp_path, monkeypatch):
     class Env:
         pass
     e = Env()
-    e.started, e.procs, e.failing, e.hold = [], [], set(), False
+    e.started, e.procs, e.failing, e.hold, e.output = [], [], set(), False, []
 
     def fake_popen(args, **kw):
         if args[0] in e.failing:
             raise FileNotFoundError(args[0])
         e.started.append(args)
-        e.procs.append(FakeProc(args, 1000 + len(e.started), held=e.hold))
+        e.procs.append(FakeProc(args, 1000 + len(e.started), held=e.hold, output=e.output))
         return e.procs[-1]
     e.server = server = importlib.reload(importlib.import_module("server"))
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
@@ -216,6 +223,135 @@ def test_speaking_json_names_the_reply_that_is_playing(env):
     env.procs[1].finish(0)
     env.drain()
     assert env.speaking()["until"] <= time.time() + 0.8
+
+
+def test_until_is_when_the_worker_says_its_sound_ends(env):
+    install_models(env.voice)
+    env.hold = True
+    sound_ends = time.time() + 0.2
+    env.output = [f"until {sound_ends:.3f}\n"]
+    env.server.speak("Want me to commit and push them?")
+    wait_until(lambda: len(env.procs) == 1)
+    wait_until(lambda: env.speaking()["until"] == pytest.approx(sound_ends, abs=0.01))
+
+    env.procs[0].finish(0)               # the process exits a while after its sound has stopped
+    env.drain()
+    assert env.speaking()["until"] == pytest.approx(sound_ends, abs=0.01)
+
+
+def test_worker_reports_when_its_last_sentence_stops_sounding(monkeypatch, capsys):
+    import types
+    sd = types.SimpleNamespace(play=lambda samples, rate: None, wait=lambda: None,
+                               get_stream=lambda: types.SimpleNamespace(latency=0.05))
+    monkeypatch.setitem(sys.modules, "sounddevice", sd)
+
+    before = time.time()
+    speak_worker.speak(OneSecondPerWord(), ["Two words.", "Three more words."], "af_heart", 1.0,
+                       play=True, started=before)
+    printed = capsys.readouterr().out.split()
+    assert len(printed) == 2 and printed[0] == "until"
+    assert before + 3.049 <= float(printed[1]) <= time.time() + 3.051   # printed to the millisecond
+
+
+class OneSecondPerWord:
+    def create(self, sentence, voice, speed):
+        import numpy as np
+        return np.zeros(24000 * len(sentence.split()), dtype=np.float32), 24000
+
+
+def no_sounddevice(monkeypatch):
+    import types
+
+    def refuse(*args, **kw):
+        raise AssertionError("played with sounddevice")
+    monkeypatch.setitem(sys.modules, "sounddevice", types.SimpleNamespace(play=refuse, wait=refuse))
+
+
+def test_speaking_json_follows_the_sound_voiceio_reports(env):
+    install_models(env.voice)
+    env.hold = True
+    sound_starts, sound_ends = time.time() + 1, time.time() + 3
+    env.output = [f"at {sound_starts:.3f}\n", f"until {sound_ends:.3f}\n"]
+    env.server.speak("Want me to commit and push them?")
+    wait_until(lambda: len(env.procs) == 1)
+    wait_until(lambda: env.speaking()["until"] == pytest.approx(sound_ends, abs=0.01))
+    assert env.speaking()["at"] == pytest.approx(sound_starts, abs=0.01)
+    assert env.speaking()["via"] == "voiceio"
+
+    env.procs[0].finish(0)
+    env.drain()
+    assert env.speaking()["until"] == pytest.approx(sound_ends, abs=0.01)
+
+
+def test_worker_plays_through_voiceio_and_reports_the_real_sound(short_vdir, monkeypatch, capsys):
+    no_sounddevice(monkeypatch)
+    helper = FakeVoiceio(vl.voiceio_socket(short_vdir))
+    speak_worker.speak(OneSecondPerWord(), ["Two words.", "Three more words."], "af_heart", 1.0,
+                       play=True, started=time.time(), helper_socket=vl.voiceio_socket(short_vdir))
+    assert helper.played == [("0", 24000, 48000), ("1", 24000, 72000)]
+
+    (at_word, at), (until_word, until) = [line.split() for line in capsys.readouterr().out.splitlines()]
+    assert (at_word, until_word) == ("at", "until")
+    assert float(until) - float(at) == pytest.approx(3, abs=0.1)
+    helper.die(0)
+
+
+def test_worker_plays_itself_when_voiceio_is_not_running(short_vdir, monkeypatch):
+    import types
+    played = []
+    sd = types.SimpleNamespace(play=lambda samples, rate: played.append(rate), wait=lambda: None,
+                               get_stream=lambda: types.SimpleNamespace(latency=0.05))
+    monkeypatch.setitem(sys.modules, "sounddevice", sd)
+    open(vl.voiceio_socket(short_vdir), "w").close()        # left behind by a helper that crashed
+
+    speak_worker.speak(OneSecondPerWord(), ["Hi."], "af_heart", 1.0, play=True, started=time.time(),
+                       helper_socket=vl.voiceio_socket(short_vdir))
+    assert played == [24000]
+
+
+def test_sigterm_tells_voiceio_to_stop(short_vdir, monkeypatch):
+    import signal
+    no_sounddevice(monkeypatch)
+    helper = FakeVoiceio(vl.voiceio_socket(short_vdir), hold=True)
+
+    def stop_when_playing():
+        wait_until(lambda: helper.played)
+        os.kill(os.getpid(), signal.SIGTERM)
+    threading.Thread(target=stop_when_playing, daemon=True).start()
+
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        with pytest.raises(SystemExit) as exited:
+            speak_worker.speak(OneSecondPerWord(), ["Two words."], "af_heart", 1.0, play=True,
+                               started=time.time(), helper_socket=vl.voiceio_socket(short_vdir))
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert exited.value.code == 143
+    wait_until(lambda: "STOP" in helper.commands)
+    helper.die(0)
+
+
+def test_worker_stops_sending_sentences_once_voiceio_stops_them(short_vdir, monkeypatch, capsys):
+    no_sounddevice(monkeypatch)
+    socket_path = vl.voiceio_socket(short_vdir)
+    helper = FakeVoiceio(socket_path, hold=True)
+
+    class StoppedDuringSecondSentence(OneSecondPerWord):
+        calls = 0
+
+        def create(self, sentence, voice, speed):
+            self.calls += 1
+            if self.calls == 2:
+                speak_worker.stop_playback(socket_path)    # the listener heard the person cut in
+                wait_until(lambda: "STOP" in helper.commands)
+                time.sleep(0.1)
+            return super().create(sentence, voice, speed)
+
+    speak_worker.speak(StoppedDuringSecondSentence(), ["One.", "Two.", "Three."], "af_heart", 1.0,
+                       play=True, started=time.time(), helper_socket=socket_path)
+    assert [item_id for item_id, _, _ in helper.played] == ["0"]
+    assert "until" not in capsys.readouterr().out
+    helper.die(0)
 
 
 @pytest.mark.parametrize("text, sentences", [
