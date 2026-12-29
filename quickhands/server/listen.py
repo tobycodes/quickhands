@@ -3,15 +3,15 @@
 # dependencies = [
 #   "numpy",
 #   "sounddevice",
-#   "webrtcvad-wheels",
+#   "onnxruntime",
 #   "faster-whisper>=1.0",
 #   "pyobjc-framework-Quartz; sys_platform == 'darwin'",
 # ]
 # ///
 """quickhands voice listener. Runs for the whole session as a Claude Code monitor.
 
-Microphone → voice activity detection → on-device Whisper → wake word / session
-rules → inbox. The quickhands mod and PostToolUse hook hand the inbox to Claude.
+Microphone → Silero VAD → Smart Turn end of turn → on-device Parakeet (Whisper as the fallback)
+→ wake word / session rules → inbox. The quickhands mod and PostToolUse hook hand the inbox to Claude.
 Nothing you say leaves the Mac. Audio is written to disk only with /listen debug on, and for
 speech heard over an echo-cancelled reply, kept in voice/debug to calibrate the echo checks.
 
@@ -22,12 +22,14 @@ It prints to stdout (which reaches Claude) only when something needs fixing, suc
 as microphone permission. Everything else goes to ~/.quickhands/voice/listener.log.
 
 Usage: listen.py            run
-       listen.py --warmup   download the speech model and exit
+       listen.py --warmup   download the speech models and exit
 """
 from __future__ import annotations
 
 import fcntl
 import functools
+import itertools
+import json
 import os
 import queue
 import signal
@@ -40,6 +42,7 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import speak_worker  # noqa: E402
+import speech_models  # noqa: E402
 import voice_logic as vl  # noqa: E402
 
 RATE = 16000
@@ -271,19 +274,24 @@ def choose_mic(d: str, cfg: dict):
 
 def build_voiceio(d: str) -> str:
     """The helper's path, compiled first if its Swift source is newer than the last build."""
-    binary = os.path.join(d, "bin", "voiceio")
-    if os.path.exists(binary) and os.path.getmtime(binary) >= os.path.getmtime(VOICEIO_SOURCE):
+    return build_helper(d, "voiceio", [VOICEIO_SOURCE])
+
+
+def build_helper(d: str, name: str, sources: list[str], timeout: float = 600) -> str:
+    """voice/bin/`name`, built first by the build.sh beside `sources` if any of them is newer than the last build."""
+    binary = os.path.join(d, "bin", name)
+    if os.path.exists(binary) and os.path.getmtime(binary) >= max(map(os.path.getmtime, sources)):
         return binary
 
-    log(d, "building voiceio")
-    build_script = os.path.join(os.path.dirname(VOICEIO_SOURCE), "build.sh")
+    log(d, f"building {name}")
+    build_script = os.path.join(os.path.dirname(sources[0]), "build.sh")
     try:
-        result = subprocess.run(["sh", build_script, binary], capture_output=True, text=True, timeout=600)
+        result = subprocess.run(["sh", build_script, binary], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
-        raise HelperFailed(f"could not build voiceio: {e}") from e
+        raise HelperFailed(f"could not build {name}: {e}") from e
     if result.returncode != 0:
         why = (result.stderr.strip().splitlines() or [f"build.sh exited with {result.returncode}"])[-1]
-        raise HelperFailed(f"could not build voiceio: {why}")
+        raise HelperFailed(f"could not build {name}: {why}")
     return binary
 
 
@@ -298,24 +306,55 @@ def rms(frame: bytes) -> float:
     return float(np.sqrt((a * a).mean())) if a.size else 0.0
 
 
-class Vad:
-    """webrtcvad (strictest setting) plus an adaptive loudness gate."""
+def speech_detection(d: str, cfg: dict):
+    """The per-frame speech flag and a maker of Segmenters, as `turn_detection` in config asks.
+    A model that can't be fetched or loaded is logged and left out, never fatal."""
+    silero = load_model(d, "silero_vad", speech_models.SileroVad)
+    vad = Vad(silero)
+    if cfg["turn_detection"] != "smart":
+        return vad, vl.Segmenter
 
-    def __init__(self, aggressiveness: int = 3):
-        try:
-            import webrtcvad
-            self._v = webrtcvad.Vad(aggressiveness)
-        except ImportError:  # pragma: no cover
-            self._v = None
+    smart_turn = load_model(d, "smart_turn", speech_models.SmartTurn)
+    if smart_turn is None:
+        log(d, "turn detection falls back to a fixed pause")
+        return vad, vl.Segmenter
+
+    end_silence = round(float(cfg["max_pause_s"]) * 1000 / FRAME_MS)
+    is_turn_complete = functools.partial(judge_turn, d, smart_turn)
+    return vad, functools.partial(vl.Segmenter, end_silence=end_silence, is_turn_complete=is_turn_complete)
+
+
+def load_model(d: str, name: str, model_class):
+    try:
+        return model_class(speech_models.fetch_model(os.path.join(d, "models"), name))
+    except Exception as e:
+        log(d, f"could not load {name}: {type(e).__name__}: {e}")
+        return None
+
+
+def judge_turn(d: str, smart_turn, pcm: bytes) -> bool:
+    t0 = time.monotonic()
+    try:
+        probability = smart_turn.completion_probability(pcm)
+    except Exception as e:
+        log(d, f"turn check failed, waiting for the pause cap: {type(e).__name__}: {e}")
+        return False
+    complete = probability > 0.5
+    log(d, f"turn {'complete' if complete else 'unfinished'}: p={probability:.2f} in "
+           f"{(time.monotonic() - t0) * 1000:.0f} ms over {len(pcm) / 2 / RATE:.1f}s of audio")
+    return complete
+
+
+class Vad:
+    """Silero VAD plus an adaptive loudness gate, which tells the person from residual echo.
+    Without Silero the loudness gate decides alone."""
+
+    def __init__(self, silero=None):
+        self.silero = silero
         self.gate = vl.NoiseGate()
 
     def __call__(self, frame: bytes) -> bool:
-        says = True
-        if self._v is not None:
-            try:
-                says = self._v.is_speech(frame, RATE)
-            except Exception:
-                says = False
+        says = self.silero(frame) if self.silero is not None else True
         return self.gate(rms(frame), says)
 
 
@@ -346,6 +385,143 @@ class Transcriber:
         ns = max(s.no_speech_prob for s in segs)
         cr = max(s.compression_ratio for s in segs)
         return text, lp, ns, cr
+
+
+TRANSCRIBER_PACKAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "transcriber")
+TRANSCRIBER_SOURCES = [os.path.join(TRANSCRIBER_PACKAGE, *parts) for parts in (
+    ("Package.swift",), ("Package.resolved",), ("Sources", "quickhands-transcribe", "main.swift"))]
+VOCABULARY = "Claude,quickhands"   # boosted, so the wake word and the product's name come through
+
+
+def make_transcriber(d: str, cfg: dict):
+    """Parakeet on a Mac unless `engine` asks for Whisper, which also stands in whenever Parakeet can't answer."""
+    load_whisper = functools.partial(Transcriber, cfg["model"], d)
+    if cfg["engine"] != "parakeet" or sys.platform != "darwin":
+        return load_whisper()
+    return ParakeetTranscriber(d, functools.partial(start_transcribe_helper, d), load_whisper)
+
+
+def start_transcribe_helper(d: str):
+    binary = build_helper(d, "quickhands-transcribe", TRANSCRIBER_SOURCES, timeout=1800)
+    return subprocess.Popen([binary, "--serve", "--vocab", VOCABULARY], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+class ParakeetTranscriber:
+    """Parakeet TDT in the quickhands-transcribe helper, on the Neural Engine. Whisper stands in while the
+    helper builds and loads, and after it fails. Whisper's scores come back as None: Parakeet has none."""
+
+    ready_timeout = 600.0   # the first start downloads the models
+    reply_timeout = 30.0    # Parakeet takes about 0.01 s per second of audio
+
+    def __init__(self, d: str, start_helper, load_whisper):
+        self.d = d
+        self.start_helper = start_helper
+        self.load_whisper = load_whisper
+        self.helper = None
+        self.whisper = None
+        self._request_ids = itertools.count()
+        self._closed = False
+        self.start_in_background()
+
+    def __call__(self, pcm: bytes):
+        """Returns (text, avg_logprob, no_speech_prob, compression_ratio)."""
+        helper = self.helper
+        if helper is not None:
+            try:
+                return helper.transcribe(pcm, next(self._request_ids), self.reply_timeout)
+            except HelperFailed as e:
+                log(self.d, f"parakeet failed, restarting it: {e}")
+                self.helper = None
+                helper.close()
+                self.start_in_background()
+        return self.whisper_transcriber()(pcm)
+
+    def whisper_transcriber(self):
+        if self.whisper is None:
+            log(self.d, "loading whisper while parakeet is unavailable")
+            self.whisper = self.load_whisper()
+        return self.whisper
+
+    def start_in_background(self):
+        threading.Thread(target=self._start, daemon=True).start()
+
+    def _start(self):
+        try:
+            helper = TranscribeHelper(self.start_helper(), self.d, self.ready_timeout)
+        except Exception as e:
+            log(self.d, f"staying on whisper: {type(e).__name__}: {e}")
+            return
+        if self._closed:
+            helper.close()
+            return
+        # Whisper holds over a gigabyte, the memory that got the listener stopped on 2026-12-18.
+        self.helper, self.whisper = helper, None
+        log(self.d, "transcribing with parakeet")
+
+    def close(self):
+        self._closed = True
+        if self.helper is not None:
+            self.helper.close()
+
+
+class TranscribeHelper:
+    """A running `quickhands-transcribe --serve`, answering one request at a time with one JSON line."""
+
+    def __init__(self, process, d: str, ready_timeout: float):
+        self.process = process
+        self.replies: queue.Queue = queue.Queue()
+        threading.Thread(target=self._read_replies, daemon=True).start()
+        threading.Thread(target=self._read_log, args=(d,), daemon=True).start()
+
+        try:
+            first = self._next_reply(ready_timeout)
+        except HelperFailed as e:
+            first = str(e)
+        if first != "READY":
+            self.close()
+            raise HelperFailed(f"quickhands-transcribe did not start: {first}")
+
+    def transcribe(self, pcm: bytes, request_id: int, timeout: float):
+        count = len(pcm) // 2
+        try:
+            self.process.stdin.write(f"TRANSCRIBE {request_id} {count}\n".encode() + pcm[:count * 2])
+            self.process.stdin.flush()
+        except (OSError, ValueError) as e:
+            raise HelperFailed(f"could not send audio: {e}") from e
+
+        try:
+            reply = json.loads(self._next_reply(timeout))
+        except ValueError as e:
+            raise HelperFailed(f"unreadable reply: {e}") from e
+        if reply.get("id") != request_id:
+            raise HelperFailed(f"answer for request {reply.get('id')}, expected {request_id}")
+        return reply["text"], None, None, None
+
+    def _next_reply(self, timeout: float) -> str:
+        try:
+            line = self.replies.get(timeout=timeout)
+        except queue.Empty:
+            raise HelperFailed(f"no answer within {timeout:.0f}s") from None
+        if line is None:
+            raise HelperFailed(f"it exited with code {self.process.poll()}")
+        return line
+
+    def _read_replies(self):
+        for raw in self.process.stdout:
+            self.replies.put(raw.decode(errors="replace").strip())
+        self.replies.put(None)
+
+    def _read_log(self, d: str):
+        for raw in self.process.stderr:
+            log(d, f"parakeet: {raw.decode(errors='replace').strip()}")
+
+    def close(self):
+        try:
+            self.process.stdin.close()  # the helper exits when its stdin closes
+            self.process.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            self.process.kill()
 
 
 class RightOptionPoller(threading.Thread):
@@ -384,16 +560,19 @@ def play(cue: str | None, enabled: bool):
 # --------------------------------------------------------------------- listener
 
 class Listener:
-    def __init__(self, d: str, mic=None, vad=None, transcriber_factory=None, clock=time.time, fallback_mic=Mic):
+    def __init__(self, d: str, mic=None, vad=None, transcriber_factory=None, clock=time.time, fallback_mic=Mic,
+                 new_segmenter=vl.Segmenter):
         self.d = d
         self.mic = mic
         self.fallback_mic = fallback_mic
         self.vad = vad or Vad()
-        self.make_transcriber = transcriber_factory or (lambda model: Transcriber(model, d))
+        self.make_transcriber = transcriber_factory or functools.partial(make_transcriber, d)
         self.transcriber = None
+        self._transcriber_for = None      # the (engine, model) it was made for
         self.clock = clock
         self.gate = vl.Gate()
-        self.seg = vl.Segmenter()
+        self.new_segmenter = new_segmenter
+        self.seg = new_segmenter()
         self.cfg = vl.load_config(d)
         self.double_tap = threading.Event()
         self.last_heard, self.last_heard_at, self.error = "", 0.0, None
@@ -402,6 +581,7 @@ class Listener:
         self._status_at = 0.0
         self._spoke_mark = (None, None)   # (at, until) of the last spoken reply seen
         self._short_segments = False      # cut audio into short pieces while the Mac talks
+        self.thought_item = ""            # inbox item holding the last delivered piece
 
     # -- config & state ----------------------------------------------------
     def set_session(self, active: bool):
@@ -438,7 +618,7 @@ class Listener:
             return
         # Without voice processing, what is half-heard as a reply starts is likely the last one's echo.
         if mark[0] != self._spoke_mark[0] and not self.voice_processing:
-            self.seg, self._short_segments = vl.Segmenter(), False  # match_segments_to_speech picks the size
+            self.seg, self._short_segments = self.new_segmenter(), False  # match_segments_to_speech picks the size
         self._spoke_mark = mark
         self.gate.note_spoken(float(spoke.get("until") or 0))
 
@@ -516,7 +696,7 @@ class Listener:
         if short == self._short_segments or (self.seg.active and not short):
             return
         self._short_segments = short
-        self.seg = vl.Segmenter(end_silence=8, max_frames=50) if short else vl.Segmenter()
+        self.seg = vl.Segmenter(end_silence=8, max_frames=50) if short else self.new_segmenter()
 
     def _check_silence(self, frame: bytes, now: float):
         if any(frame):
@@ -547,11 +727,18 @@ class Listener:
             except OSError:
                 pass
 
+    def current_transcriber(self):
+        """The transcriber `engine` and `model` ask for, replacing the last one when either changed."""
+        wanted = (self.cfg["engine"], self.cfg["model"])
+        if self.transcriber is None or self._transcriber_for != wanted:
+            getattr(self.transcriber, "close", lambda: None)()
+            self.transcriber, self._transcriber_for = self.make_transcriber(self.cfg), wanted
+        return self.transcriber
+
     def handle_utterance(self, pcm: bytes, ended_at: float, voiced: list[bool] | None = None):
-        if self.transcriber is None or self.transcriber.name != self.cfg["model"]:
-            self.transcriber = self.make_transcriber(self.cfg["model"])
+        transcriber = self.current_transcriber()
         t0 = time.monotonic()
-        text, lp, ns, cr = (list(self.transcriber(pcm)) + [None] * 4)[:4]
+        text, lp, ns, cr = (list(transcriber(pcm)) + [None] * 4)[:4]
         now = self.clock()
         spoke = vl.speaking_info(self.d)
         secs = len(pcm) / 2 / RATE
@@ -565,8 +752,10 @@ class Listener:
 
         level = vl.speech_level_dbfs(pcm, voiced)
         dec = self.gate.decide(text, now, lp, ns, cr, speaking=speaking, barge_in=barge_in,
-                               reply=spoke.get("text", ""), level_dbfs=level, began_at=ended_at - secs)
+                               reply=spoke.get("text", ""), level_dbfs=level, began_at=ended_at - secs,
+                               ended_at=ended_at)
         verdict = f"{dec.why} ({dec.reason})" if dec.reason else dec.why
+        verdict += ", continues the last piece" if dec.continues else ""
         # Speech that wasn't for Claude stays out of the log unless debug is on.
         shown = repr(text) if dec.deliver or self.cfg.get("debug") else f"<{len(text.split())} words>"
         log(self.d, f"heard {shown} [{secs:.1f}s audio, level={level:.1f} dBFS, {time.monotonic() - t0:.2f}s to "
@@ -584,13 +773,21 @@ class Listener:
             self.stop_speaking()
         if dec.deliver and dec.text:
             if vl.owner_alive(self.d, now):
-                vl.enqueue(self.d, dec.text, dec.why, now, interrupt=dec.interrupt)
+                self.deliver(dec, now)
             else:
                 log(self.d, "no session holds voice; dropped")
                 dec.sound = None
         play(dec.sound, self.cfg["sounds"])
         self.write_status(force=True)
         return dec
+
+    def deliver(self, dec: vl.Decision, now: float):
+        """Queue the speech for Claude, joining a resumed thought onto the piece before it."""
+        if dec.continues and self.thought_item and not dec.interrupt:
+            self.thought_item = vl.add_to_thought(self.d, self.thought_item, dec.text, dec.why, now)
+        else:
+            self.thought_item = vl.enqueue(self.d, dec.text, dec.why, now, interrupt=dec.interrupt,
+                                           continues=dec.continues)
 
     def remove_reply_echo(self, text: str, spoke: dict, speaking: bool, barge_in: bool, began_at: float) -> str | None:
         """`text` without the Mac's own reply in it, or None if it was all echo."""
@@ -602,7 +799,8 @@ class Listener:
         if speaking:
             return vl.interrupt_in_speech(text, reply) or vl.strip_echo_prefix(text, reply) or None
         # Only audio that began before the reply finished can be its echo, so a short answer that repeats the question's words still gets through.
-        if reply and began_at < float(spoke.get("until") or spoke.get("at") or 0) + 1 and echo_of_reply(text, reply):
+        if reply and began_at < float(spoke.get("until") or spoke.get("at") or 0) + 1 and (
+                echo_of_reply(text, reply) or vl.is_trailing_echo(text, reply)):
             return None
         return text
 
@@ -630,7 +828,7 @@ class Listener:
             log(self.d, f"mic open: {getattr(self.mic, 'device_name', '') or 'default input'}")
         elif not want and self.mic.is_open and not self.reply_playing():
             self.mic.close()
-            self.seg = vl.Segmenter()
+            self.seg = self.new_segmenter()
             log(self.d, f"mic closed ({self.why_mic_unwanted()})")
 
     def read_mic(self):
@@ -661,18 +859,22 @@ def acquire_lock(d: str):
 def main():
     d = vl.voice_dir()
     if "--warmup" in sys.argv:
-        Transcriber(vl.load_config(d)["model"], d)
-        print("speech model ready")
+        warm_up(d, vl.load_config(d))
         return
     lock = None
     while lock is None:  # another session owns the mic; wait our turn
         lock = acquire_lock(d)
         if lock is None:
             time.sleep(5)
-    listener = Listener(d, mic=choose_mic(d, vl.load_config(d)))
+    cfg = vl.load_config(d)
+    vad, new_segmenter = speech_detection(d, cfg)
+    listener = Listener(d, mic=choose_mic(d, cfg), vad=vad, new_segmenter=new_segmenter)
+    if cfg["engine"] == "parakeet":
+        listener.current_transcriber()  # builds and loads Parakeet in the background before anyone speaks
     if listener.cfg["double_tap"]:
         RightOptionPoller(listener.double_tap.set).start()
-    log(d, f"listener started, mode={listener.cfg['mode']}")
+    log(d, f"listener started, mode={listener.cfg['mode']}, turn detection {cfg['turn_detection']}, "
+           f"engine {cfg['engine']}")
     while True:
         try:
             listener.step()
@@ -688,6 +890,18 @@ def main():
             except Exception:
                 pass
             time.sleep(3)
+
+
+def warm_up(d: str, cfg: dict):
+    """Fetch every model the listener may load, so the first utterance doesn't wait for a download."""
+    Transcriber(cfg["model"], d)
+    speech_detection(d, cfg)
+    if cfg["engine"] == "parakeet" and sys.platform == "darwin":
+        try:
+            TranscribeHelper(start_transcribe_helper(d), d, ParakeetTranscriber.ready_timeout).close()
+        except (HelperFailed, OSError) as e:
+            print(f"parakeet is unavailable, whisper will transcribe: {e}")
+    print("speech models ready")
 
 
 if __name__ == "__main__":

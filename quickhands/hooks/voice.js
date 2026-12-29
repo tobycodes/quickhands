@@ -62,9 +62,14 @@ async function claimOne($, interruptOnly = false) {
     const r = await $.process.run(['mv', d + '/inbox/' + name, d + '/claimed/' + name])
     if (r.exitCode !== 0) continue
     const item = await readJson($, d + '/claimed/' + name)
-    if (item && item.text) return { name: name, text: item.text }
+    if (item && item.text) return { name: name, text: item.text, continues: !!item.continues }
   }
   return null
+}
+
+// A continuation finishes the person's previous message after a pause, so Claude reads both as one request.
+function spoken(item) {
+  return (item.continues ? '🎙 (continuing what they just said) ' : '🎙 ') + item.text
 }
 
 async function putBack($, name) {
@@ -99,7 +104,7 @@ async function interruptIfBusy($) {
     return
   }
   submitting = true
-  const text = '🎙 ' + item.text + '\n(This interrupted you mid-task. Say in one sentence where you stopped, then do what they ask.)'
+  const text = spoken(item) + '\n(This interrupted you mid-task. Say in one sentence where you stopped, then do what they ask.)'
   $.prompt.submit({ text: text, asUser: true }).then(
     async result => {
       submitting = false
@@ -120,7 +125,7 @@ async function deliverIfIdle($) {
   if (!item) return
   submitting = true
   // Not awaited: submit resolves only when the new turn starts.
-  $.prompt.submit({ text: '🎙 ' + item.text, asUser: true }).then(
+  $.prompt.submit({ text: spoken(item), asUser: true }).then(
     async result => {
       submitting = false
       if (result && result.drop) {

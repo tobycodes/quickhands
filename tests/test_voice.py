@@ -14,6 +14,7 @@ from fake_voiceio import FakeVoiceio, short_vdir  # noqa: E402,F401
 
 FRAME = b"\x01\x00" * 480  # 30 ms of non-silent int16 audio
 LOUD_FRAME = (3000).to_bytes(2, "little", signed=True) * 480    # -20.8 dBFS, a person talking
+PAUSE = vl.Segmenter().end_silence + 5          # frames of silence that end an utterance
 QUIET_FRAME = (200).to_bytes(2, "little", signed=True) * 480    # -44.3 dBFS, residual echo
 
 
@@ -128,13 +129,19 @@ def test_off_mode():
 def test_segmenter_cuts_utterances():
     s = vl.Segmenter()
     out = []
-    pattern = [False] * 20 + [True] * 40 + [False] * 30 + [True] * 3 + [False] * 30
+    pattern = [False] * 20 + [True] * 40 + [False] * PAUSE + [True] * 3 + [False] * PAUSE
     for sp in pattern:
         r = s.feed(FRAME, sp)
         if r:
             out.append(r)
     assert len(out) == 1                       # the 3-frame blip is dropped
     assert len(out[0]) // len(FRAME) >= 40     # includes pre-roll and trailing silence
+
+
+def test_segmenter_keeps_a_thought_across_a_one_and_a_half_second_pause():
+    s = vl.Segmenter()
+    thought = [True] * 40 + [False] * 50 + [True] * 40 + [False] * PAUSE
+    assert len([r for r in (s.feed(FRAME, sp) for sp in thought) if r]) == 1
 
 
 def test_segmenter_hard_cap():
@@ -145,7 +152,7 @@ def test_segmenter_hard_cap():
 
 def test_segmenter_keeps_a_one_word_answer():
     s = vl.Segmenter()
-    yes = [False] * 20 + [True] * 9 + [False] * 30     # a spoken "yes": about 270 ms the VAD calls speech
+    yes = [False] * 20 + [True] * 9 + [False] * PAUSE  # a spoken "yes": about 270 ms the VAD calls speech
     assert [r for r in (s.feed(FRAME, sp) for sp in yes) if r]
 
 
@@ -246,7 +253,7 @@ class ScriptedTranscriber:
 
 
 def speech(n=40, frame=FRAME):
-    return [frame] * n + [b"\x00\x00" * 480] * 30
+    return [frame] * n + [b"\x00\x00" * 480] * PAUSE
 
 
 def test_mic_stays_closed_until_quickhands(vdir, monkeypatch):
@@ -270,7 +277,7 @@ def test_listener_end_to_end(vdir, monkeypatch):
     for _ in range(3):
         mic.pending = speech()
         L.step()
-        clock[0] += 2
+        clock[0] += 10   # far enough apart that each piece is its own request
         vl.write_json(os.path.join(vdir, "owner.json"), {"token": "tok-A", "at": clock[0]})
     texts = [i["text"] for i in vl.claim_all(vdir)]
     assert texts == ["open Safari", "and go to the news"]
@@ -686,7 +693,7 @@ def test_listener_hears_an_answer_that_repeats_words_of_the_question(vdir, monke
     monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
     question = "Should I add it to your Google calendar, or to the Reminders app on this Mac?"
     vl.write_json(os.path.join(vdir, "speaking.json"),
-                  {"until": time.time() - 5, "text": question, "at": time.time() - 12})
+                  {"until": time.time() - 10, "text": question, "at": time.time() - 17})
     make_owner(vdir, time.time() + 3600)
     mic = FakeMic()
     L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f), transcriber_factory=lambda m: ScriptedTranscriber(
@@ -804,7 +811,7 @@ def feed(L, clock, frames):
 def test_listener_hears_a_quick_yes_right_after_the_reply(vdir, monkeypatch):
     sound_ended = time.time()
     L, mic, clock = listener_after_reply(vdir, monkeypatch, "Yes.", sound_ended, start=sound_ended)
-    feed(L, clock, [SILENCE] * 10 + [FRAME] * 9 + [SILENCE] * 30)
+    feed(L, clock, [SILENCE] * 10 + [FRAME] * 9 + [SILENCE] * PAUSE)
     assert [(i["text"], i["via"]) for i in vl.claim_all(vdir)] == [("Yes.", "follow-up")]
 
 
@@ -814,7 +821,7 @@ def test_listener_ignores_the_misheard_end_of_the_reply_even_when_it_runs_late(v
     feed(L, clock, [FRAME] * 30 + [SILENCE] * 7)
     clock[0] += 0.6
     mic.backlog = 0.6                       # the previous transcription held up the frame loop
-    feed(L, clock, [SILENCE] * 30)
+    feed(L, clock, [SILENCE] * PAUSE)
     assert vl.claim_all(vdir) == []
 
 
@@ -1065,14 +1072,14 @@ def test_an_echo_cancelled_reply_keeps_whole_utterances(vdir, monkeypatch):
     vl.write_json(os.path.join(vdir, "speaking.json"),
                   {"until": time.time() + 60, "text": BOOKING, "at": time.time(), "via": "voiceio"})
     mic.pending = [FRAME]; L.step()
-    assert L.seg.active and L.seg.max_frames == 600
+    assert L.seg.active and L.seg.max_frames == vl.Segmenter().max_frames
 
 
 def test_an_answer_that_repeats_the_question_right_after_an_echo_cancelled_reply(vdir, monkeypatch):
     sound_ended = time.time()
     L, mic, clock = listener_after_reply(vdir, monkeypatch, "yes, push them", sound_ended, start=sound_ended,
                                          mic=EchoCancellingMic(), via="voiceio")
-    feed(L, clock, [FRAME] * 9 + [SILENCE] * 30)
+    feed(L, clock, [FRAME] * 9 + [SILENCE] * PAUSE)
     assert [i["text"] for i in vl.claim_all(vdir)] == ["yes, push them"]
 
 
@@ -1266,3 +1273,158 @@ def test_mic_stays_open_while_the_speak_worker_is_still_playing(vdir, monkeypatc
     vl.write_json(os.path.join(vdir, "speaking.json"), {"at": clock[0] - 5, "until": 0, "pid": os.getpid(), "text": "hi"})
     L.step()
     assert mic.is_open
+
+
+def test_a_misheard_echo_running_past_the_end_of_a_cancelled_reply_is_dropped(vdir, monkeypatch):
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    reply = ("Makes sense. I'd drop three sections from the global rules: agent teams, shared worktree setups, "
+             "and Stitch stacking. The list is on screen. Should I go ahead?")
+    heard = ("In a sense, I got resection from the global rules. We did teams, they had worked together, "
+             "and did staffing. The list is on screen. Can I go ahead?")   # logged on 2026-12-16
+    clock = [1000.0]
+    vl.write_json(os.path.join(vdir, "speaking.json"),
+                  {"at": 1000.0, "until": 1010.0, "text": reply, "via": "voiceio"})
+    make_owner(vdir, 5000.0)
+    L = listen.Listener(vdir, mic=EchoCancellingMic(), vad=lambda f: any(f),
+                        transcriber_factory=lambda m: ScriptedTranscriber([heard]), clock=lambda: clock[0])
+    L.step()
+    feed(L, clock, [FRAME] * 330 + [SILENCE] * PAUSE)    # the echo trails the reply, then the 4 s pause
+    assert vl.claim_all(vdir) == []
+
+
+# ------------------------------------------------------- a thought resumed after a pause
+
+def test_continue_window_defaults_to_four_seconds(vdir):
+    assert vl.load_config(vdir)["continue_s"] == 4
+
+
+def test_speech_resumed_soon_after_a_delivered_piece_continues_it_without_the_wake_word():
+    g = vl.Gate()
+    g.configure(cfg(mode="wake", follow_up_s=0), 0)
+    first = g.decide("Claude, my Mac is getting really tight.", 10, ended_at=10)
+    assert first.deliver and not first.continues
+
+    rest = g.decide("so stop running three Docker stacks", 15, began_at=12.5, ended_at=15)
+    assert rest.deliver and rest.continues and rest.text == "so stop running three Docker stacks"
+
+
+def test_the_continue_window_counts_from_when_the_speech_began():
+    g = vl.Gate()
+    g.configure(cfg(mode="wake"), 0)
+    g.decide("Claude, open the settings file and", 10, ended_at=10)
+    assert g.decide("change the pause", 30, began_at=13.9, ended_at=29).continues
+    assert not g.decide("and then commit it", 40, began_at=34, ended_at=40).continues
+
+
+def test_only_a_delivered_piece_can_be_continued():
+    g = vl.Gate()
+    g.configure(cfg(mode="wake"), 0)
+    assert g.decide("random tv chatter", 10, ended_at=10).why == "ignored"
+    assert g.decide("more tv chatter", 12, began_at=11, ended_at=12).why == "ignored"
+
+
+def test_noise_between_the_pieces_does_not_break_the_thought():
+    g = vl.Gate()
+    g.configure(cfg(mode="wake"), 0)
+    g.decide("Claude, rebase the branch onto main", 10, ended_at=10)
+    assert g.decide("Thank you.", 11, began_at=10.5, ended_at=11).why == "noise"
+    assert g.decide("and open the pull request", 14, began_at=12, ended_at=14).continues
+
+
+def test_a_stop_is_never_part_of_a_thought():
+    g = vl.Gate()
+    g.configure(cfg(mode="session", session={"active": True}), 0)
+    g.decide("open mail", 10, ended_at=10)
+    stop = g.decide("stop listening", 12, began_at=11, ended_at=12)
+    assert stop.why == "stop" and not stop.continues
+
+    g.configure(cfg(mode="wake", follow_up_s=0), 13)
+    assert not g.decide("and the drafts folder", 14, began_at=13, ended_at=14).deliver
+
+
+def test_an_interrupt_is_never_merged_into_the_thought_before_it():
+    g = vl.Gate()
+    g.configure(cfg(mode="wake"), 0)
+    g.decide("Claude, open Safari", 10, ended_at=10)
+    g.set_claude(True, 10)
+    d = g.decide("wait, use Chrome", 12, began_at=11, ended_at=12)
+    assert d.interrupt and d.deliver and not d.continues
+
+
+def test_a_continuation_is_appended_to_the_piece_still_waiting(vdir):
+    first = vl.enqueue(vdir, "my Mac is getting really tight.", "wake", 100.0)
+    assert vl.add_to_thought(vdir, first, "so stop running three Docker stacks", "follow-up", 103.0) == first
+
+    items = vl.claim_all(vdir)
+    assert [(i["text"], i.get("continues")) for i in items] == [
+        ("my Mac is getting really tight. so stop running three Docker stacks", None)]
+    assert os.listdir(os.path.join(vdir, "inbox")) == []
+
+
+def test_a_continuation_of_a_piece_claude_already_has_is_marked(vdir):
+    first = vl.enqueue(vdir, "my Mac is getting really tight.", "wake", 100.0)
+    vl.claim_all(vdir)
+
+    second = vl.add_to_thought(vdir, first, "so stop running three Docker stacks", "follow-up", 103.0)
+
+    assert second != first
+    assert [(i["text"], i["continues"]) for i in vl.claim_all(vdir)] == [
+        ("so stop running three Docker stacks", True)]
+
+
+def test_inject_phrases_a_continuation_as_the_rest_of_the_thought(vdir, tmp_path):
+    make_owner(vdir, time.time())
+    env = {"QUICKHANDS_HOME": str(tmp_path)}
+    vl.enqueue(vdir, "so stop running three Docker stacks", "follow-up", continues=True)
+
+    ctx = run_hook("voice_inject.py", {"session_id": "sess-A"}, env)["hookSpecificOutput"]["additionalContext"]
+
+    assert ctx.startswith("🎙 The person continued the same thought, out loud:")
+    assert "three Docker stacks" in ctx and "one request" in ctx
+
+
+def test_inject_warns_that_a_thought_may_go_on(vdir, tmp_path):
+    make_owner(vdir, time.time())
+    vl.enqueue(vdir, "my Mac is getting really tight.", "wake")
+    out = run_hook("voice_inject.py", {"session_id": "sess-A"}, {"QUICKHANDS_HOME": str(tmp_path)})
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert ctx.startswith("🎙 The person just said, out loud:") and "more may follow" in ctx
+
+
+def listen_to_pieces(vdir, monkeypatch, pieces, gap_s, claim_between=False):
+    """Each piece heard `gap_s` after the last, as a FakeMic utterance of about 3.4 s."""
+    import listen
+    monkeypatch.setattr(listen, "play", lambda cue, enabled: None)
+    clock = [1000.0]
+    make_owner(vdir, clock[0])
+    mic = FakeMic()
+    L = listen.Listener(vdir, mic=mic, vad=lambda f: any(f),
+                        transcriber_factory=lambda m: ScriptedTranscriber(pieces), clock=lambda: clock[0])
+    claimed = []
+    for _ in pieces:
+        mic.pending = speech()
+        L.step()
+        if claim_between:
+            claimed += vl.claim_all(vdir)
+        clock[0] += gap_s + len(speech()) * 0.03
+        vl.write_json(os.path.join(vdir, "owner.json"), {"token": "tok-A", "at": clock[0]})
+    return claimed + vl.claim_all(vdir)
+
+
+def test_listener_delivers_a_resumed_thought_as_one_message(vdir, monkeypatch):
+    items = listen_to_pieces(vdir, monkeypatch, ["Claude, my Mac is getting really tight.",
+                                                 "so stop running three Docker stacks"], gap_s=2.1)
+    assert [i["text"] for i in items] == ["my Mac is getting really tight. so stop running three Docker stacks"]
+
+
+def test_listener_marks_the_rest_of_a_thought_claude_already_has(vdir, monkeypatch):
+    items = listen_to_pieces(vdir, monkeypatch, ["Claude, my Mac is getting really tight.",
+                                                 "so stop running three Docker stacks"], gap_s=2.1, claim_between=True)
+    assert [(i["text"], i.get("continues")) for i in items] == [
+        ("my Mac is getting really tight.", None), ("so stop running three Docker stacks", True)]
+
+
+def test_listener_keeps_a_later_request_separate(vdir, monkeypatch):
+    items = listen_to_pieces(vdir, monkeypatch, ["Claude, open Safari", "and go to the news"], gap_s=8)
+    assert [(i["text"], i.get("continues")) for i in items] == [("open Safari", None), ("and go to the news", None)]

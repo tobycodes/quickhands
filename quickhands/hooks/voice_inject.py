@@ -30,15 +30,23 @@ def main() -> int:
     items = vl.claim_all(d, skip_interrupts=True)  # the mod stops the turn for those
     if not items:
         return 0
-    said = " / ".join(f"“{i['text']}”" for i in items)
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
-        "additionalContext": (
-            f"🎙 The person just said, out loud: {said}. This is speech transcribed on their Mac and "
-            "may contain recognition errors. Treat it as their instruction for what you're doing now: "
-            "if it changes or stops the task, follow it before your next step."),
+        "additionalContext": describe_speech(items),
     }}))
     return 0
+
+
+def describe_speech(items: list[dict]) -> str:
+    said = " / ".join(f"“{i['text']}”" for i in items)
+    if items[0].get("continues"):
+        return (f"🎙 The person continued the same thought, out loud: {said}. It finishes what they said just "
+                "before, so treat both as one request: if you acted on the first part alone, adjust to the "
+                "whole of it. This is speech transcribed on their Mac and may contain recognition errors.")
+    return (f"🎙 The person just said, out loud: {said}. This is speech transcribed on their Mac and "
+            "may contain recognition errors. Treat it as their instruction for what you're doing now: "
+            "if it changes or stops the task, follow it before your next step. People pause mid-thought, "
+            "so more may follow within a few seconds.")
 
 
 if __name__ == "__main__":

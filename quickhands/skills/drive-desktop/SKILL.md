@@ -9,6 +9,9 @@ description: How to control the Mac quickly with the quickhands tools (look, act
 - A message that starts with 🎙, or context saying "The person just said, out loud", is speech
   transcribed on their Mac. Expect small recognition errors ("cloud" for "Claude", homophones);
   go with the obvious meaning. If it's ambiguous and acting wrongly would matter, ask out loud.
+- People pause mid-thought, so a piece can arrive a few seconds after the one it finishes. A 🎙
+  message "(continuing what they just said)", or context saying "The person continued the same
+  thought", is the rest of their previous message: treat the two as one request.
 - They may not be looking at the screen. Reply with `speak` in one short sentence: what you're
   about to do, a quick question, or that you're done. Keep the written reply short too.
 - Never say the wake word ("Claude") in a spoken reply: the microphone could hear it. Don't open

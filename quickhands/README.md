@@ -47,7 +47,8 @@ No app can switch these on by itself. That's macOS protecting you. If a prompt d
 - **Talk over the Mac.** On a Mac's own speakers and mic, the listener plays Claude's replies through a small helper (`voiceio`, compiled with `swiftc` the first time) that uses macOS voice processing, the echo cancellation FaceTime uses. The mic then doesn't hear the reply, so anything you say while the Mac talks stops the reply and goes to Claude. With Bluetooth headphones, without `swiftc`, or with `/listen mic` set to another input, it plays replies itself, and only the interrupt words get through while the Mac talks. `listener.log` says which one is in use (`voiceio READY vp=1` means echo cancellation is on).
 - “Stop listening” ends a session or the follow-up window.
 - In wake mode, double-tapping right ⌥ opens the follow-up window without saying the wake word.
-- `/listen words claude,jarvis` changes the wake word. `/listen model base.en` trades accuracy for speed (`tiny.en`, `base.en`, `small.en`, `medium.en`, `large-v3-turbo`).
+- `/listen words claude,jarvis` changes the wake word.
+- Speech becomes text with NVIDIA's Parakeet on the Mac's Neural Engine, in a helper (`quickhands-transcribe`) built with SwiftPM the first time. Whisper transcribes while it builds, and if it can't run. To use Whisper always, set `"engine": "whisper"` in `~/.quickhands/voice/config.json`. `/listen model base.en` then trades accuracy for speed (`tiny.en`, `base.en`, `small.en`, `medium.en`, `large-v3-turbo`).
 - `/listen status` shows what it last heard and which microphone it uses. `/listen mic MacBook` picks a specific input; `/listen debug on` keeps the last 20 clips it heard (on your Mac only) so you can play them back.
 - `/listen speak off` stops Claude talking back: it still hears you and answers in text. `/listen speak on` turns spoken replies back on.
 - Claude talks back with Kokoro, an open-source voice that runs on your Mac. The first reply downloads it (about 350 MB, once) and uses the Mac's own voice until it's ready. `/listen voice mac` switches to the Mac's own voice, `/listen voice kokoro` switches back, and a Kokoro voice name such as `/listen voice bf_emma` picks a different Kokoro voice.
@@ -62,7 +63,7 @@ No app can switch these on by itself. That's macOS protecting you. If a prompt d
 
 ## Privacy
 
-Speech is turned into text **on your Mac** with Whisper (faster-whisper), and Claude's spoken replies are made on your Mac too, with Kokoro. Audio is never sent anywhere, and never saved unless you turn on `/listen debug on`, which keeps the last 20 clips on your Mac. Only the text of what you said to Claude reaches Claude, like typed messages, and it's kept on your Mac for 10 minutes (to check a spoken yes) before it's deleted. In wake mode, everything else the mic hears is transcribed locally and thrown away: the log notes that something was heard, not what. The orange mic dot stays on while it listens. Use session mode if you'd rather the mic only be open when you ask.
+Speech is turned into text **on your Mac** with Parakeet (or Whisper, its fallback), and Claude's spoken replies are made on your Mac too, with Kokoro. Audio is never sent anywhere, and never saved unless you turn on `/listen debug on`, which keeps the last 20 clips on your Mac. Only the text of what you said to Claude reaches Claude, like typed messages, and it's kept on your Mac for 10 minutes (to check a spoken yes) before it's deleted. In wake mode, everything else the mic hears is transcribed locally and thrown away: the log notes that something was heard, not what. The orange mic dot stays on while it listens. Use session mode if you'd rather the mic only be open when you ask.
 
 ## How it's fast
 
@@ -82,13 +83,13 @@ Ordinary computer use is one model call per action: screenshot → think → one
 - Apps that draw their UI on a canvas give little or no control list, so Claude falls back to screenshots.
 - Speech reaches Claude as text right after you finish a sentence, not as live audio.
 - One listener per Mac, owned by one Claude Code session at a time.
-- English by default. For other languages, set a multilingual model: `/listen model small`.
+- English by default. For other languages, set `"engine": "whisper"` and a multilingual model: `/listen model small`.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| Status line stays on “voice starting…” | The first start installs the speech engine and downloads the model. Give it a minute. `~/.quickhands/voice/listener.log` shows progress. |
+| Status line stays on “voice starting…” | The first start installs the speech engine and downloads the model. Give it a minute. Building Parakeet takes a few minutes more, with Whisper transcribing meanwhile. `~/.quickhands/voice/listener.log` shows progress. |
 | It never hears you | `/listen status`. If Claude mentions the microphone, allow it for your terminal app and restart that app. |
 | Black screenshots, or clicks do nothing | Ask Claude to run `setup`, then switch on what it says and restart your terminal app. |
 | `/quickhands` doesn't exist | Plugin not loaded: `/plugin` › Installed. Mods need Claude Code 2.1.287 or later. |
@@ -103,7 +104,7 @@ Ordinary computer use is one model call per action: screenshot → think → one
 ```
 claude --plugin-dir ./quickhands      # load from a checkout
 uv run --with pytest --with numpy --with pillow --with 'mcp>=1.12,<2' \
-  --with faster-whisper --with sounddevice --with webrtcvad-wheels \
+  --with faster-whisper --with sounddevice --with onnxruntime \
   python -m pytest tests              # unit and end-to-end tests (no Mac needed)
 claude plugin validate ./quickhands
 ```
@@ -112,7 +113,9 @@ claude plugin validate ./quickhands
 |---|---|
 | `server/server.py` | MCP tools: look, act, wait_for, speak, setup |
 | `server/mac.py` | macOS screen capture, input events, Accessibility tree |
-| `server/listen.py` | Voice listener (runs as a monitor): mic, VAD, Whisper, wake word |
+| `server/listen.py` | Voice listener (runs as a monitor): mic, VAD, end of turn, speech to text, wake word |
+| `server/transcriber/` | SwiftPM helper the listener runs: Parakeet TDT on the Neural Engine through FluidAudio. Given wav files, it is a `bench.py --engine-cmd` |
+| `server/speech_models.py` | Silero VAD and Smart Turn v3 through onnxruntime, downloaded and verified on first use |
 | `server/speak_worker.py` | Speaks one reply with Kokoro, sentence by sentence |
 | `server/voiceio/` | Swift helper the listener runs: mic and reply playback through macOS voice processing. `check.py` measures how much echo is left |
 | `server/voice_logic.py` | Wake words, follow-up and session rules, segmenter, inbox (pure, tested) |

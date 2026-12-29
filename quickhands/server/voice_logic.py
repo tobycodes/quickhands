@@ -20,6 +20,7 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 # ------------------------------------------------------------------------ paths
 
@@ -54,11 +55,14 @@ def write_json(path: str, data) -> None:
 # ----------------------------------------------------------------------- config
 
 MODES = ("wake", "session", "off")
+TURN_DETECTION = ("smart", "pause")
+ENGINES = ("parakeet", "whisper")
 DEFAULT_CONFIG = {
     "mode": "off",               # off until /quickhands; wake: say "Claude, …"; session: open mic during a session
     "wake_words": ["claude"],
     "follow_up_s": 20,           # after you address Claude, keep listening without the wake word
     "session_timeout_s": 180,    # session mode: end the session after this much quiet
+    "engine": "parakeet",        # parakeet: Parakeet TDT on the Neural Engine; whisper: faster-whisper, also Parakeet's fallback
     "model": "small.en",         # faster-whisper model: tiny.en, base.en, small.en, medium.en, large-v3-turbo
     "sounds": True,
     "speak": True,               # read Claude's replies aloud; /listen speak off: Claude replies in text only
@@ -69,6 +73,9 @@ DEFAULT_CONFIG = {
     "auto_approve": False,       # set by /quickhands: quickhands' own tools run without prompts
     "owner_token": "",           # which Claude Code session owns voice (set by /quickhands in that session)
     "owner_session": "",         # that session's id, learned when it calls setup(claim=token)
+    "turn_detection": "smart",   # smart: Smart Turn judges each pause; pause: a fixed 2 s pause ends an utterance
+    "max_pause_s": 3,            # smart: this much silence ends an utterance even if Smart Turn says it's unfinished
+    "continue_s": 4,             # speech starting this soon after a delivered piece is the rest of the same thought
 }
 
 OWNER_STALE_S = 8      # the owner session's mod heartbeats every ~2 s
@@ -83,6 +90,10 @@ def load_config(d: str) -> dict:
             cfg[k] = v
     if cfg["mode"] not in MODES:
         cfg["mode"] = "off"
+    if cfg["turn_detection"] not in TURN_DETECTION:
+        cfg["turn_detection"] = "smart"
+    if cfg["engine"] not in ENGINES:
+        cfg["engine"] = "parakeet"
     if isinstance(cfg["wake_words"], str):
         cfg["wake_words"] = [w.strip() for w in cfg["wake_words"].split(",") if w.strip()]
     return cfg
@@ -188,6 +199,8 @@ def sounds_like_a_person(avg_logprob: float | None, no_speech_prob: float | None
     return avg_logprob is None or avg_logprob > -0.45
 
 
+# A misheard echo that ran past the reply's end scored 0.76, a real cut-in at most 0.64.
+TRAILING_ECHO_SIMILARITY = 0.7
 ECHO_SIMILARITY = 0.6     # 13:12:38's misheard echo scored 0.63, cut-ins like "wait a second" 0.54 at most
 ECHO_LEVEL_DBFS = -38.0   # residual echo over live replies reached -38 dBFS (2026-12-15 log)
 CUT_IN_MARGIN_DB = 8.0    # the person speaking at the Mac measured -21 dBFS, so -30 leaves room both ways
@@ -250,6 +263,7 @@ class Decision:
     sound: str | None = None     # which cue to play: "listening", "sent", "stopped"
     reason: str = ""             # why it's probably echo, with the scores that said so
     interrupt: bool = False      # cut Claude off: stop its turn or its spoken reply
+    continues: bool = False      # the rest of the thought delivered just before
 
 
 @dataclass
@@ -258,6 +272,8 @@ class Gate:
     mode: str = "wake"
     follow_up_s: float = 20
     session_timeout_s: float = 180
+    continue_s: float = 4
+    thought_ended_at: float | None = None   # end of the last delivered piece, while a pause may still continue it
     matcher: WakeMatcher = field(default_factory=lambda: WakeMatcher(["claude"]))
     conversation_until: float = 0.0   # wake mode: follow-up window
     session_active: bool = False
@@ -270,6 +286,7 @@ class Gate:
         self.mode = cfg["mode"]
         self.follow_up_s = float(cfg["follow_up_s"])
         self.session_timeout_s = float(cfg["session_timeout_s"])
+        self.continue_s = float(cfg["continue_s"])
         words = tuple(cfg["wake_words"]) or ("claude",)
         if words != self._words:
             self._words, self.matcher = words, WakeMatcher(words)
@@ -306,13 +323,28 @@ class Gate:
 
     def decide(self, text: str, now: float, avg_logprob=None, no_speech_prob=None,
                compression_ratio=None, speaking: bool = False, barge_in: bool = False,
-               reply: str = "", level_dbfs: float | None = None, began_at: float | None = None) -> Decision:
+               reply: str = "", level_dbfs: float | None = None, began_at: float | None = None,
+               ended_at: float | None = None) -> Decision:
         """barge_in: the mic can't hear the Mac's reply, so speech during it is the person cutting in.
 
         reply and level_dbfs: the reply playing and the speech's loudness, to tell leftover echo from the person.
-        began_at: when the person started speaking, so a long answer begun inside the reply window still counts.
+        began_at and ended_at: when the person started and stopped speaking. A long answer begun inside the
+        reply window still counts, and speech begun soon after a delivered piece continues it.
         """
-        window_open = self.conversation_open(now if began_at is None else min(began_at, now))
+        decision = self._decide(text, now, avg_logprob, no_speech_prob, compression_ratio, speaking, barge_in,
+                                reply, level_dbfs, now if began_at is None else min(began_at, now))
+        self._follow_thought(decision, now if ended_at is None else ended_at)
+        return decision
+
+    def _follow_thought(self, decision: Decision, ended_at: float):
+        if decision.deliver:
+            self.thought_ended_at = ended_at
+        elif decision.why in ("stop", "interrupt"):
+            self.thought_ended_at = None
+
+    def _decide(self, text: str, now: float, avg_logprob, no_speech_prob, compression_ratio, speaking: bool,
+                barge_in: bool, reply: str, level_dbfs: float | None, began_at: float) -> Decision:
+        window_open = self.conversation_open(began_at)
         if self.mode == "off":
             return Decision(why="ignored")
         if is_noise(text, avg_logprob, no_speech_prob, compression_ratio):
@@ -335,7 +367,9 @@ class Gate:
         if speaking and not barge_in:  # the mic hears the Mac too, so only an interrupt gets through
             return Decision(why="ignored")
 
-        decision = self._decide_by_mode(text, now, addressed, rest, window_open)
+        continues = continues_thought(began_at, self.thought_ended_at, self.continue_s)
+        decision = self._decide_by_mode(text, now, addressed, rest, window_open or continues)
+        decision.continues = decision.deliver and continues
         if barge_in and decision.deliver:
             decision.interrupt = self.claude_busy
         return decision
@@ -359,6 +393,11 @@ class Gate:
         return Decision(why="ignored")
 
 
+def continues_thought(began_at: float, thought_ended_at: float | None, continue_s: float) -> bool:
+    """Speech begun within `continue_s` of the last delivered piece's end is the rest of that thought."""
+    return thought_ended_at is not None and began_at - thought_ended_at <= continue_s
+
+
 # ------------------------------------------------------------------- segmenter
 
 @dataclass
@@ -366,11 +405,14 @@ class Segmenter:
     """Cuts a stream of 30 ms frames into utterances using per-frame speech flags.
 
     Anything long enough to start an utterance is kept: a spoken "yes" is only about 270 ms of speech.
+    With `is_turn_complete`, each pause of `turn_pause` frames asks it whether the person has finished.
     """
     start_frames: int = 6        # this many speech frames in the last `window` start an utterance
     window: int = 10
-    end_silence: int = 25        # ~750 ms of silence ends it
-    max_frames: int = 600        # ~18 s hard cap
+    end_silence: int = 67        # ~2 s of silence ends it, so a thinking pause doesn't cut a long thought short
+    max_frames: int = 2000       # ~60 s hard cap
+    is_turn_complete: Callable[[bytes], bool] | None = None   # given the utterance so far
+    turn_pause: int = 7          # ~200 ms
     voiced: list = field(default_factory=list)   # per-frame speech flags of the utterance last returned
     _ring: list = field(default_factory=list)
     _buf: list = field(default_factory=list)
@@ -393,11 +435,16 @@ class Segmenter:
         self._buf.append(frame)
         self._flags.append(is_speech)
         self._silence = 0 if is_speech else self._silence + 1
-        if self._silence >= self.end_silence or len(self._buf) >= self.max_frames:
+
+        if self._silence >= self.end_silence or len(self._buf) >= self.max_frames or self._turn_is_over():
             out, self.voiced = b"".join(self._buf), self._flags
             self._in, self._buf, self._flags, self._silence = False, [], [], 0
             return out
         return None
+
+    def _turn_is_over(self) -> bool:
+        return (self.is_turn_complete is not None and self._silence == self.turn_pause
+                and self.is_turn_complete(b"".join(self._buf)))
 
     @property
     def active(self) -> bool:
@@ -449,13 +496,33 @@ class DoubleTap:
 
 # --------------------------------------------------------------------- inbox
 
-def enqueue(d: str, text: str, why: str, now: float | None = None, interrupt: bool = False) -> str:
+def enqueue(d: str, text: str, why: str, now: float | None = None, interrupt: bool = False,
+            continues: bool = False) -> str:
     now = now or time.time()
     name = f"{now:.3f}-{os.getpid()}.json"
     item = {"text": text, "via": why, "at": now}
     if interrupt:
         item["interrupt"] = True
+    if continues:
+        item["continues"] = True
     write_json(os.path.join(d, "inbox", name), item)
+    return name
+
+
+def add_to_thought(d: str, name: str, text: str, why: str, now: float | None = None) -> str:
+    """Append `text` to the waiting inbox item `name`, or if it was claimed already, queue `text` marked
+    as continuing it. Returns the name of the item that now ends the thought."""
+    path = os.path.join(d, "inbox", name)
+    held = path + ".appending"
+    try:
+        os.rename(path, held)   # a claim renames the same file, so only one of the two can win
+    except OSError:
+        return enqueue(d, text, why, now, continues=True)
+
+    item = read_json(held, {}) or {}
+    item["text"] = f"{item.get('text', '')} {text}".strip()
+    write_json(path, item)
+    os.remove(held)
     return name
 
 
@@ -612,6 +679,11 @@ def is_loud_echo(heard: str, spoken: str) -> bool:
     """Leftover echo that voice processing let through: at least three words, nearly all from the reply."""
     h, said = _words(heard), set(_words(spoken))
     return len(h) >= 3 and sum(w in said for w in h) >= 0.8 * len(h)
+
+
+def is_trailing_echo(heard: str, spoken: str) -> bool:
+    """A long stretch of the reply, misheard: a short answer can echo the question's words and still be meant."""
+    return len(_words(heard)) >= 6 and similarity_to_reply(heard, spoken) >= TRAILING_ECHO_SIMILARITY
 
 
 def is_echo(heard: str, spoken: str) -> bool:
